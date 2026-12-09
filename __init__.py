@@ -892,11 +892,12 @@ def _grid_shortcut_context_menu(self, context):
 class CME_Preferences(bpy.types.AddonPreferences):
     bl_idname = __package__ or __name__
     grid_key: bpy.props.EnumProperty(name='Shortcut Key', items=_GRID_KEYS, default='NONE', update=_update_grid_key)
-    disk_cache: BoolProperty(name='Persistent Disk Preview Cache', default=True)
+    auto_native_previews: BoolProperty(name='Automatically Render Material Previews', default=False, description='Enable automatic native preview jobs; may stall with remote textures. Manual refresh remains available')
     def draw(self, context):
         self.layout.prop(self, 'grid_key', text='Material Grid Shortcut')
         self.layout.operator('cme.assign_grid_shortcut', text='Assign / Restore Grid Shortcut', icon='KEYINGSET')
-        self.layout.prop(self, 'disk_cache')
+        self.layout.prop(self, 'auto_native_previews')
+        self.layout.label(text='Previews are cached in memory; no background disk scans')
 
 
 def cme_prefs():
@@ -2856,10 +2857,17 @@ def draw_pin_control(layout, scene):
     row.enabled = bool(targets)
     action(row, "PIN", "Unpin from Grid" if targets and targets <= pinned else "Keep in Grid", "PINNED" if targets and targets <= pinned else "UNPINNED")
 
+def _auto_native_previews():
+    prefs = cme_prefs()
+    return bool(prefs and prefs.auto_native_previews)
+
 def thumbnail_icon(mat):
     # Cached ID thumbnails use Blender's icon renderer, not live preview regions.
     try:
-        preview = mat.preview_ensure()
+        preview = mat.preview
+        if not _auto_native_previews():
+            return preview.icon_id if preview and min(preview.icon_size) > 0 else 0
+        preview = preview or mat.preview_ensure()
         icon = layout_icon(mat) or (preview.icon_id if preview else 0)
     except (RuntimeError, AttributeError):
         icon = 0
@@ -2905,11 +2913,6 @@ class CME_OT_refresh_previews(Operator):
         else:
             count = len(targets)
         _clear_preview_pixels()
-        try:
-            folder = _disk_dir()
-            if folder:
-                for path in folder.glob('*.bin'): path.unlink(missing_ok=True)
-        except OSError: pass
         for instance in list(_grid_instances):
             for mat in targets:
                 key=(mat.name,mat.as_pointer())
@@ -3270,90 +3273,7 @@ def _get_preview(identity, signature):
     return entry[1:]
 
 
-import hashlib, os, struct, tempfile
-from pathlib import Path
-
-def _disk_dir():
-    prefs = cme_prefs()
-    if not prefs or not prefs.disk_cache or not bpy.data.filepath: return None
-    folder = bpy.utils.extension_path_user(__package__ or __name__, path='previews', create=True)
-    return Path(folder) if folder else None
-
-def _disk_key(mat, signature):
-    # Include graph topology, scalar inputs, texture paths and file metadata.
-    # Skip packed/generated images and nested groups: their content cannot be
-    # cheaply fingerprinted with sufficient confidence.
-    if not mat or not mat.node_tree or mat.animation_data or mat.node_tree.animation_data: return None
-    records = []
-    for n in mat.node_tree.nodes:
-        if n.type not in {'BSDF_PRINCIPLED','OUTPUT_MATERIAL','TEX_IMAGE','TEX_COORD','UVMAP','MAPPING','NORMAL_MAP','BUMP','MATH','VECT_MATH','MIX','MIX_RGB','SEPRGB','COMBRGB','SEPARATE_COLOR','COMBINE_COLOR','RGB','VALUE','REROUTE','HUE_SAT','BRIGHTCONTRAST','GAMMA','INVERT'}: return None
-        values = []
-        for inp in n.inputs:
-            if hasattr(inp,'default_value'):
-                v = inp.default_value
-                values.append((inp.identifier,tuple(v) if hasattr(v,'__len__') and not isinstance(v,str) else str(v)))
-        props = []
-        for output in n.outputs:
-            if n.type in {'RGB','VALUE'} and hasattr(output,'default_value'):
-                v = output.default_value
-                props.append((output.identifier,tuple(v) if hasattr(v,'__len__') else v))
-        for name in ('operation','blend_type','interpolation','projection','extension','vector_type','space','convention','distribution','uv_map','projection_blend','is_active_output','target','clamp','use_clamp','invert','subsurface_method','data_type','factor_mode','clamp_factor','clamp_result','blend_type'):
-            if hasattr(n,name): props.append((name,str(getattr(n,name))))
-        image = getattr(n,'image',None)
-        if image:
-            if image.source != 'FILE' or image.packed_file or image.is_dirty: return None
-            path = bpy.path.abspath(image.filepath,library=image.library)
-            try:
-                st = os.stat(path); props.append((path,st.st_size,st.st_mtime_ns,image.colorspace_settings.name))
-            except OSError: return None
-        records.append((n.name,n.bl_idname,values,props))
-    links = sorted((l.from_node.name,l.from_socket.identifier,l.to_node.name,l.to_socket.identifier) for l in mat.node_tree.links)
-    settings = tuple((name,str(getattr(mat,name))) for name in ('surface_render_method','use_backface_culling','diffuse_color','preview_render_type') if hasattr(mat,name))
-    return hashlib.sha256(repr((bpy.app.version, bpy.data.filepath, mat.name_full, settings, signature, records, links)).encode()).hexdigest()
-
-def _disk_path(mat, signature):
-    try:
-        folder = _disk_dir(); key = _disk_key(mat,signature) if folder else None
-        return folder / (key+'.bin') if key else None
-    except (OSError,ValueError,TypeError,AttributeError,RuntimeError,ReferenceError): return None
-
-def _disk_read(mat, signature):
-    path = _disk_path(mat,signature)
-    if not path: return None
-    try:
-        with path.open('rb') as f:
-            w,h = struct.unpack('<II', f.read(8))
-            if not (96 <= min(w,h) <= max(w,h) <= 1024): return None
-            pixels = array('f'); pixels.frombytes(f.read(w*h*16+1))
-            if len(pixels) != w*h*4: return None
-        return w,h,pixels
-    except (OSError,ValueError,struct.error): return None
-
-_disk_pruned = 0.0
-
-def _disk_write(mat, signature, w, h, pixels):
-    global _disk_pruned
-    path = _disk_path(mat,signature)
-    if not path or max(w,h)>1024: return
-    temp = None
-    try:
-        if path.exists(): return
-        with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
-            temp = f.name; f.write(struct.pack('<II',w,h)); f.write(pixels.tobytes())
-        os.replace(temp,path)
-        temp = None
-        if monotonic()-_disk_pruned < 15: return
-        _disk_pruned = monotonic()
-        files = sorted(path.parent.glob('*.bin'), key=lambda p:p.stat().st_mtime,reverse=True)
-        total = 0
-        for p in files:
-            total += p.stat().st_size
-            if total > 256*1024*1024: p.unlink(missing_ok=True)
-    except OSError: pass
-    finally:
-        if temp:
-            try: os.unlink(temp)
-            except OSError: pass
+import hashlib
 
 def _find_live_area(window_key, screen_key, area_key, region_key, area_type=None, wm_key=None):
     try:
@@ -3619,7 +3539,7 @@ class _GridRuntime:
                     mat = bpy.data.materials.get(name)
                     if mat is None or mat.as_pointer() != pointer:
                         continue
-                    if _complex_preview(mat) and (name,pointer) not in self.manual_previews:
+                    if (not _auto_native_previews() or _complex_preview(mat)) and (name,pointer) not in self.manual_previews:
                         continue
                     if now < self.requested.get(pointer, 0):
                         continue
@@ -4522,7 +4442,7 @@ class _GridRuntime:
                     baseline, ready, deadline = dirty
                     self.pending = True
                     if now >= ready:
-                        if (not _complex_preview(mat) or key in self.manual_previews) and now >= self.requested.get(key[1],0) and now < deadline:
+                        if ((_auto_native_previews() and not _complex_preview(mat)) or key in self.manual_previews) and now >= self.requested.get(key[1],0) and now < deadline:
                             self.preview_queue.append(key)
                         # Compare content even when the native image size is unchanged.
                         if now >= self.retry.get(key,(0,0))[0] and monotonic() < upload_deadline:
@@ -4571,15 +4491,11 @@ class _GridRuntime:
                         if pixels is not None:
                             self.native_stamps[key] = (pw,ph,hashlib.blake2b(pixels.tobytes(),digest_size=16).digest())
                             _store_preview(identity, sig, pw, ph, pixels)
-                            if min(pw,ph) >= 96 and not _complex_preview(mat): _disk_write(mat,sig,pw,ph,pixels)
                         else:
                             stored = _get_preview(identity, sig)
-                            if stored is None and attempts == 1 and not _complex_preview(mat):
-                                stored = _disk_read(mat,sig)
-                                if stored is not None: _store_preview(identity,sig,*stored)
                             if stored is not None:
                                 pw, ph, pixels = stored
-                            elif not first_draw and attempts == 1 and not _complex_preview(mat):
+                            elif _auto_native_previews() and not first_draw and attempts == 1 and not _complex_preview(mat):
                                 thumbnail_icon(mat)
                         if pixels is not None:
                             uploads += 1
@@ -4660,7 +4576,7 @@ class _GridRuntime:
                     batch=batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+q,b),(a+q,b+r),(a,b+r)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
                     gpu.state.blend_set('NONE')
                     sh.bind(); sh.uniform_sampler('image',texture); batch.draw(sh)
-                    if dirty: text(x+8,y+26,'Live approx.' if approximate else 'Refresh needed' if _complex_preview(mat) and key not in self.manual_previews else 'Updating...',10)
+                    if dirty: text(x+8,y+26,'Live approx.' if approximate else 'Refresh needed' if (not _auto_native_previews() or _complex_preview(mat)) and key not in self.manual_previews else 'Updating...',10)
                     elif approximate: text(x+8,y+26,'Approx.',10)
                 else:
                     text(x+8,y+tile//2,'Preview pending',12)

@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "compact_material_editor"
-version = "1.0.0"
+version = "1.0.1"
 name = "Compact Material Editor"
 tagline = "Scene material previews and quick shader editing"
 maintainer = "Peter Gatchev"
@@ -10,4 +10,4 @@ blender_version_max = "5.4.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-files = "Open texture images and store optional preview caches"
+files = "Open texture images selected by the user"
