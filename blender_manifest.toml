@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "compact_material_editor"
-version = "1.0.34"
+version = "1.0.37"
 name = "Compact Material Editor"
 tagline = "Scene material previews and quick shader editing"
 maintainer = "Peter Gatchev"

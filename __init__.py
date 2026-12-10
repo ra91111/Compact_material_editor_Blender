@@ -171,8 +171,23 @@ def pick_selected_mesh_materials(context):
 
 
 def principled(mat):
-    if mat and mat.use_nodes and mat.node_tree:
+    if not mat or not mat.use_nodes or not mat.node_tree:
+        return None
+    output = _material_output(mat)
+    surface = output.inputs.get('Surface') if output else None
+    if surface is None or not surface.is_linked:
         return next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    queue = [link.from_node for link in surface.links]
+    seen = set()
+    while queue and len(seen) < 128:
+        node = queue.pop(0)
+        key = node.as_pointer()
+        if key in seen: continue
+        seen.add(key)
+        if node.type == 'BSDF_PRINCIPLED': return node
+        queue.extend(link.from_node for sock in node.inputs
+                     if sock.type == 'SHADER' or node.type == 'REROUTE' for link in sock.links)
+    return None
 
 class CME_Slot(PropertyGroup):
     material: PointerProperty(type=bpy.types.Material)
@@ -1128,10 +1143,15 @@ def _group_channel(sock):
     if 'normal' in name or 'bump' in name: return 'Normal'
     if 'roughness' in name or 'gloss' in name: return 'Roughness'
     if 'metal' in name: return 'Metallic'
-    if sock.type == 'RGBA' or 'color' in name or 'colour' in name or 'tint' in name: return 'Base Color'
     if 'opacity' in name or 'alpha' in name: return 'Alpha'
-    if 'emission' in name: return 'Emission Color'
+    if 'emission' in name or 'emissive' in name: return 'Emission Color'
+    if sock.type == 'RGBA' or 'color' in name or 'colour' in name or 'tint' in name: return 'Base Color'
     return ''
+
+
+def _has_group_channel(mat, channel):
+    return any(_group_channel(sock) == channel for node in _surface_groups(mat)
+               for sock in _group_inputs(node))
 
 
 def _draw_group_inputs(layout, mat, channel=None):
@@ -2250,12 +2270,17 @@ class CME_OT_vertex_blend(Operator):
     height_invert: bpy.props.BoolProperty(name='Invert Heights',default=False)
     height_debug: bpy.props.BoolProperty(name='Preview Blend Mask',description='Show the final layer weights as unlit RGB (or grayscale in Alpha mode)',default=False)
 
+    uv_tiling: bpy.props.FloatVectorProperty(name='Tiling', size=2, default=(1.0,1.0), min=0.001, soft_max=32.0)
+    uv_offset: bpy.props.FloatVectorProperty(name='UV Offset', size=2, default=(0.0,0.0), soft_min=-2.0, soft_max=2.0)
+    uv_rotation: bpy.props.FloatProperty(name='Rotation', subtype='ANGLE', default=0.0)
+
     displacement_scale: bpy.props.FloatProperty(name='Displacement Scale',default=0.01,min=0.0,soft_max=0.2,subtype='DISTANCE',update=_vertex_live_update)
 
     def invoke(self,context,event):
         self.live_token=''
         self.mask_layout='PACKED'; self.mask_source='VERTEX'; self.mask_image=''; self.mask_path=''; self.alpha_mask_channel='ALPHA'
         self.displacement_scale=0.01
+        self.uv_tiling=(1,1); self.uv_offset=(0,0); self.uv_rotation=0
         mat=material(context.scene)
         self.existing_material=''
         self.blend_mode='RGBW'; self.attribute='BlendMask'; self.material_name='Vertex Blend'
@@ -2282,6 +2307,9 @@ class CME_OT_vertex_blend(Operator):
             if not mat.is_editable:
                 self.report({'ERROR'},'This blend material is read-only'); return {'CANCELLED'}
             self.existing_material=mat.name
+            self.uv_tiling=tuple(mat.get('cme_blend_uv_tiling',(1,1)))
+            self.uv_offset=tuple(mat.get('cme_blend_uv_offset',(0,0)))
+            self.uv_rotation=float(mat.get('cme_blend_uv_rotation',0))
             self.material_name=mat.name
             self.blend_mode=mat['cme_vertex_blend_mode']
             self.attribute=mat.get('cme_vertex_blend_attribute','BlendMask')
@@ -2370,6 +2398,8 @@ class CME_OT_vertex_blend(Operator):
             l.prop(self,'mask_path')
             if self.blend_mode=='ALPHA': l.prop(self,'alpha_mask_channel')
         l.prop(self,'assign')
+        box=l.box(); box.label(text='Texture Mapping (all layers; mask unchanged)')
+        row=box.row(align=True); row.prop(self,'uv_tiling'); row.prop(self,'uv_offset'); row.prop(self,'uv_rotation')
         l.prop(self,'height_lerp')
         if self.height_lerp:
             l.prop(self,'height_method')
@@ -2481,6 +2511,14 @@ class CME_OT_vertex_blend(Operator):
             output=n.new('ShaderNodeOutputMaterial'); output.location=(1500,400)
             link(shader.outputs['BSDF'],output.inputs['Surface'])
             uv=n.new('ShaderNodeTexCoord'); uv.label='Shared UV Coordinates'; uv.location=(-2350,400)
+            layer_uv=uv.outputs['UV']
+            if tuple(self.uv_tiling)!=(1.0,1.0) or tuple(self.uv_offset)!=(0.0,0.0) or self.uv_rotation!=0:
+                mapping=n.new('ShaderNodeMapping'); mapping.vector_type='POINT'; mapping.label='CME | Shared Layer Mapping'; mapping.location=(-2110,400)
+                mapping.inputs['Scale'].default_value=(*self.uv_tiling,1.0)
+                mapping.inputs['Location'].default_value=(*self.uv_offset,0.0)
+                mapping.inputs['Rotation'].default_value=(0.0,0.0,self.uv_rotation)
+                link(layer_uv,mapping.inputs['Vector']); layer_uv=mapping.outputs['Vector']
+
             if self.mask_source=='TEXTURE':
                 image=_cme_data_image(self.mask_image,self.mask_path)
                 if image is None: raise ValueError('Choose an RGB / alpha mask image')
@@ -2568,7 +2606,7 @@ class CME_OT_vertex_blend(Operator):
                         if image.colorspace_settings.name!='Non-Color':
                             image=image.copy(); image.colorspace_settings.name='Non-Color'
                         tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - Height'; tex.image=image; tex.location=(-1900,1700-(i-1)*350)
-                        link(uv.outputs['UV'],tex.inputs['Vector'])
+                        link(layer_uv,tex.inputs['Vector'])
                         gray=n.new('ShaderNodeRGBToBW'); gray.location=(-1600,1700-(i-1)*350); link(tex.outputs['Color'],gray.inputs[0])
                         h=gray.outputs[0]
                         if getattr(self,f'invert_{i}_5'):
@@ -2647,7 +2685,7 @@ class CME_OT_vertex_blend(Operator):
                     image=image.copy(); image.colorspace_settings.name='Non-Color'
                 tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - ORM Packed'; tex.image=image
                 tex.location=(-1900+(i-1)*300,-2300)
-                link(uv.outputs['UV'],tex.inputs['Vector'])
+                link(layer_uv,tex.inputs['Vector'])
                 sep=n.new('ShaderNodeSeparateColor'); sep.mode='RGB'; sep.label=f'Layer {i} - ORM Channels'
                 sep.location=(tex.location.x,-2600); link(tex.outputs['Color'],sep.inputs[0])
                 packed[i]=sep
@@ -2701,7 +2739,7 @@ class CME_OT_vertex_blend(Operator):
                         cs='sRGB' if k==0 else 'Non-Color'
                         if image.colorspace_settings.name!=cs:
                             image=image.copy(); image.colorspace_settings.name=cs
-                        tex.image=image; link(uv.outputs['UV'],tex.inputs['Vector'])
+                        tex.image=image; link(layer_uv,tex.inputs['Vector'])
                         value=tex.outputs['Alpha'] if k==4 and getattr(self,f'opacity_source_{i}')=='ALPHA' else tex.outputs['Color']
                         if k>=2 and getattr(self,f'invert_{i}_{k}'):
                             inv=n.new('ShaderNodeMath'); inv.operation='SUBTRACT'; inv.inputs[0].default_value=1.0
@@ -2744,7 +2782,7 @@ class CME_OT_vertex_blend(Operator):
                     for i in range(1,count+1):
                         image=_cme_data_image(getattr(self,f'image_{i}_9'),getattr(self,f'path_{i}_9'))
                         if image is None: continue
-                        detail=n.new('ShaderNodeTexImage'); detail.image=image; detail.label=f'Layer {i} - Detail Normal'; detail.location=(-1800+(i-1)*300,-4800); link(uv.outputs['UV'],detail.inputs['Vector'])
+                        detail=n.new('ShaderNodeTexImage'); detail.image=image; detail.label=f'Layer {i} - Detail Normal'; detail.location=(-1800+(i-1)*300,-4800); link(layer_uv,detail.inputs['Vector'])
                         strength=n.new('ShaderNodeValue'); strength.label=f'Layer {i} - Detail Normal Strength'; strength.outputs[0].default_value=getattr(self,f'detail_strength_{i}')
                         values[i-1]=_cme_detail_mix(t,values[i-1],detail.outputs['Color'],strength.outputs[0],f'Layer {i} - Detail Normal Blend')
                 if k==4:
@@ -2782,7 +2820,7 @@ class CME_OT_vertex_blend(Operator):
                         image=image.copy(); image.colorspace_settings.name='Non-Color'
                     tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - Ambient Occlusion'; tex.image=image
                     tex.location=(-1900+(i-1)*300,-3100)
-                    link(uv.outputs['UV'],tex.inputs['Vector']); ao_sources[i]=tex.outputs['Color']
+                    link(layer_uv,tex.inputs['Vector']); ao_sources[i]=tex.outputs['Color']
                 elif i in packed: ao_sources[i]=packed[i].outputs['Red']
             if ao_sources:
                 # AO is blended using the same final weights as the other maps.
@@ -2827,7 +2865,7 @@ class CME_OT_vertex_blend(Operator):
                         image=image.copy(); image.colorspace_settings.name='Non-Color'
                     tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - Displacement'; tex.image=image
                     tex.location=(-1900+(i-1)*300,-3500)
-                    link(uv.outputs['UV'],tex.inputs['Vector'])
+                    link(layer_uv,tex.inputs['Vector'])
                     raw=tex.outputs['Color']
                     if getattr(self,f'disp_invert_{i}'):
                         raw=math('SUBTRACT',1.0,raw,-3800,-1100+(i-1)*200)
@@ -2888,6 +2926,9 @@ class CME_OT_vertex_blend(Operator):
             committed=True
             mat['cme_vertex_blend_mode']=self.blend_mode; mat['cme_vertex_blend_attribute']=attr; mat['cme_vertex_height_lerp']=self.height_lerp
             mat['cme_vertex_displacement_scale']=self.displacement_scale
+            mat['cme_blend_uv_tiling']=list(self.uv_tiling)
+            mat['cme_blend_uv_offset']=list(self.uv_offset)
+            mat['cme_blend_uv_rotation']=self.uv_rotation
             mat['cme_blend_mask_layout']=self.mask_layout
             mat['cme_blend_mask_source']=self.mask_source; mat['cme_blend_alpha_channel']=self.alpha_mask_channel
             for i in range(1,7):
@@ -3404,7 +3445,90 @@ def _draw_extra_map_buttons(layout,mat,feature=None):
         op=row.operator('cme.extra_maps',text=label); op.material_name=mat.name; op.feature=key
 
 
+def _mapping_targets(mat):
+    if not mat or not mat.node_tree: return []
+    return [n for n in mat.node_tree.nodes if n.type=='TEX_IMAGE' and n.image and n.projection=='FLAT']
+
+
+def _managed_mapping(tex):
+    sock=tex.inputs['Vector']
+    node=sock.links[0].from_node if sock.is_linked else None
+    return node if node and node.type=='MAPPING' and node.get('cme_uv_mapping') and node.vector_type=='POINT' else None
+
+
+class CME_OT_texture_mapping(Operator):
+    bl_idname='cme.texture_mapping'
+    bl_label='Texture Mapping'
+    bl_options={'UNDO'}
+    material_name: bpy.props.StringProperty(options={'HIDDEN','SKIP_SAVE'})
+    node_name: bpy.props.StringProperty(options={'HIDDEN','SKIP_SAVE'})
+    all_textures: bpy.props.BoolProperty(name='All Flat Image Textures',default=False)
+    tiling: bpy.props.FloatVectorProperty(name='Tiling',size=2,default=(1,1),min=0.001,soft_max=32)
+    offset: bpy.props.FloatVectorProperty(name='UV Offset',size=2,default=(0,0),soft_min=-2,soft_max=2)
+    rotation: bpy.props.FloatProperty(name='Rotation',subtype='ANGLE',default=0)
+    def invoke(self,context,event):
+        mat=bpy.data.materials.get(self.material_name)
+        targets=_mapping_targets(mat)
+        if not mat or not mat.is_editable or mat.get('cme_vertex_blend_mode') or not targets: return {'CANCELLED'}
+        tex=mat.node_tree.nodes.get(self.node_name) if self.node_name else targets[0]
+        if tex not in targets: return {'CANCELLED'}
+        self.node_name=tex.name
+        m=_managed_mapping(tex)
+        if m:
+            self.tiling=m.inputs['Scale'].default_value[:2]; self.offset=m.inputs['Location'].default_value[:2]; self.rotation=m.inputs['Rotation'].default_value[2]
+        self._window_key=context.window.as_pointer(); _rename_dialog_windows.add(self._window_key)
+        result=context.window_manager.invoke_props_dialog(self,width=400)
+        if 'RUNNING_MODAL' not in result: self.cancel(context)
+        return result
+    def draw(self,context):
+        l=self.layout; l.label(text=self.node_name); l.prop(self,'all_textures')
+        l.prop(self,'tiling'); l.prop(self,'rotation'); l.prop(self,'offset')
+        l.label(text='Identity: tiling 1, rotation 0, offset 0')
+    def cancel(self,context):
+        _rename_dialog_windows.discard(getattr(self,'_window_key',None))
+    def execute(self,context):
+        self.cancel(context)
+        mat=bpy.data.materials.get(self.material_name)
+        if not mat or not mat.is_editable or mat.get('cme_vertex_blend_mode'): return {'CANCELLED'}
+        targets=_mapping_targets(mat); tree=mat.node_tree
+        if not self.all_textures: targets=[n for n in targets if n.name==self.node_name]
+        if not targets: return {'CANCELLED'}
+        try:
+            for tex in targets:
+                m=_managed_mapping(tex)
+                if m is None:
+                    if tuple(self.tiling)==(1,1) and tuple(self.offset)==(0,0) and self.rotation==0: continue
+                    sock=tex.inputs['Vector']; upstream=sock.links[0].from_socket if sock.is_linked else None
+                    if upstream is None:
+                        uv=next((n for n in tree.nodes if n.type=='TEX_COORD' and n.get('cme_mapping_uv')),None)
+                        if uv is None:
+                            uv=tree.nodes.new('ShaderNodeTexCoord'); uv['cme_mapping_uv']=True; uv.location=(tex.location.x-480,tex.location.y)
+                        upstream=uv.outputs['UV']
+                    m=tree.nodes.new('ShaderNodeMapping'); m.vector_type='POINT'; m['cme_uv_mapping']=True; m.label='CME | Texture Mapping'; m.location=(tex.location.x-240,tex.location.y)
+                    tree.links.new(upstream,m.inputs['Vector']); tree.links.new(m.outputs['Vector'],sock)
+                m.inputs['Scale'].default_value=(*self.tiling,1.0)
+                m.inputs['Location'].default_value=(*self.offset,0.0)
+                m.inputs['Rotation'].default_value=(0.0,0.0,self.rotation)
+            _refresh_texture_material(mat)
+        except (RuntimeError,ValueError,TypeError,ReferenceError) as exc:
+            self.report({'ERROR'},str(exc)); return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+def _draw_mapping_controls(layout,mat):
+    box=layout.box(); box.label(text='Texture Mapping')
+    if mat.get('cme_vertex_blend_mode'):
+        box.label(text='Shared tiling, rotation and offset in Edit Vertex Paint Blend')
+        return
+    targets=_mapping_targets(mat)
+    if not targets: box.label(text='No flat image textures in this material'); return
+    for tex in targets:
+        row=box.row(); row.operator_context='INVOKE_DEFAULT'
+        op=row.operator('cme.texture_mapping',text=tex.label or tex.image.name); op.material_name=mat.name; op.node_name=tex.name
+
+
 def _draw_surface_settings(layout, mat):
+    _draw_mapping_controls(layout,mat)
     if principled(mat): _draw_extra_map_buttons(layout,mat)
     box = layout.box(); box.label(text='Backface Culling')
     for names, label in ((('use_backface_culling',), 'Camera'), (('use_backface_culling_shadow',), 'Shadow'), (('use_backface_culling_lightprobe_volume',), 'Light Probe Volume')):
@@ -3487,7 +3611,8 @@ class CME_OT_quick_color(Operator):
         mat = bpy.data.materials.get(self.material_name)
         if not mat: return {'CANCELLED'}
         channel = {'COLOR':'Base Color','TEXTURE':'Base Color'}.get(self.channel,self.channel)
-        sock = _editable_channel_socket(mat, channel) if channel in _ADJUST_CHANNELS else None
+        group_channel = self.channel == 'GROUP_INPUTS' or _has_group_channel(mat, channel)
+        sock = _editable_channel_socket(mat, channel) if channel in _ADJUST_CHANNELS and not group_channel else None
         if mat.is_editable and sock is not None and sock.is_linked:
             try:
                 n, created = _ensure_texture_adjust(mat, sock, channel)
@@ -3515,7 +3640,7 @@ class CME_OT_quick_color(Operator):
                 self.cancel(context)
                 self.report({'ERROR'}, str(exc))
                 return {'CANCELLED'}
-        if (self.channel == 'GROUP_INPUTS' or not principled(mat)) and _surface_groups(mat) and self.channel not in {'VIEWPORT','SURFACE_SETTINGS','Displacement','Subsurface Weight'}:
+        if (group_channel or not principled(mat)) and _surface_groups(mat) and self.channel not in {'VIEWPORT','SURFACE_SETTINGS','Displacement','Subsurface Weight'}:
             self._adjust_window = context.window.as_pointer()
             _rename_dialog_windows.add(self._adjust_window)
             result = context.window_manager.invoke_props_dialog(self, width=460)
@@ -3590,7 +3715,7 @@ class CME_OT_quick_color(Operator):
             return
         node = principled(mat)
         channel = {'COLOR':'Base Color','TEXTURE':'Base Color'}.get(self.channel,self.channel)
-        if (self.channel == 'GROUP_INPUTS' or not node) and _draw_group_inputs(self.layout, mat, None if self.channel == 'GROUP_INPUTS' else channel):
+        if (self.channel == 'GROUP_INPUTS' or _has_group_channel(mat, channel) or not node) and _draw_group_inputs(self.layout, mat, None if self.channel == 'GROUP_INPUTS' else channel):
             return
         sock = _editable_channel_socket(mat, channel) if node else None
         if not sock:
@@ -5261,7 +5386,7 @@ class _GridRuntime:
                     quick_shift = quick_height - 276
                     node = principled(active)
                     surface_groups = _surface_groups(active)
-                    group_button_width = min(210, max(100, width//2)) if surface_groups and node else 0
+                    group_button_width = min(210, max(100, width//2)) if surface_groups else 0
                     text(left+9,qy+257+quick_shift,fit_label('QUICK EDIT  ·  '+active.name,width-22-group_button_width),12)
                     if group_button_width:
                         quick_button('GROUP_INPUTS',left+width-group_button_width-12,qy+252+quick_shift,group_button_width,'Custom Shader Parameters',tint=(.25,.36,.52,1),enabled=editable)
@@ -5275,14 +5400,15 @@ class _GridRuntime:
                             rgb=tuple(max(0.,min(1.,float(v)))**(1/2.2) for v in value[:3])
                             rect(x+half-29,qy+227+quick_shift,25,15,(*rgb,1))
                     swatch('VIEWPORT',left+8,'Viewport Color',active.diffuse_color,editable)
-                    groups = surface_groups if not node else []
+                    groups = surface_groups
                     group_channels = {}
                     for group in groups:
                         for inp in _group_inputs(group):
                             group_channels.setdefault(_group_channel(inp), []).append(inp)
                     tint_node = _texture_adjust_node(sock, 'Base Color')
-                    if groups:
-                        quick_button('GROUP_INPUTS',left+12+half,qy+224+quick_shift,half,'Shader Group Inputs',enabled=editable)
+                    if group_channels.get('Base Color'):
+                        colors = [inp for inp in group_channels['Base Color'] if inp.type == 'RGBA' and not inp.is_linked and not getattr(inp,'hide_value',False)]
+                        swatch('COLOR',left+12+half,'Base Color · Group',colors[0].default_value if colors else None,editable)
                     else:
                         swatch('COLOR',left+12+half,'Base Color' if sock and not sock.is_linked else 'Diffuse Tint' if sock else 'No BSDF',sock.default_value if sock and not sock.is_linked else tint_node.inputs[2].default_value if tint_node else (1,1,1,1) if sock else None,editable and sock is not None)
                     expanded = quick_shift >= 72
@@ -5324,8 +5450,10 @@ class _GridRuntime:
                         if channel == 'Emission Color':
                             strength = node.inputs.get('Emission Strength') if node else None
                             label = 'Emission' + (f' {strength.default_value:.2f}' if strength and not strength.is_linked else '')
+                        if group_channels.get(channel):
+                            label = channel if channel != 'Emission Color' else 'Emission'
                         quick_button('VALUE:'+channel,left+8,y,value_w,label,tint=channel_tints.get(channel, (.20,.22,.25,1)),enabled=editable and sock is not None)
-                        if groups and channel != 'Displacement':
+                        if groups and channel != 'Displacement' and (group_channels.get(channel) or not node):
                             matches = group_channels.get(channel, ())
                             if matches:
                                 quick_button('VALUE:'+channel,left+8,y,value_w,label,tint=channel_tints.get(channel, (.20,.22,.25,1)),enabled=editable)
@@ -5516,7 +5644,7 @@ class _GridRuntime:
                         # Fade only empty placeholders toward the dark preview background.
                         for k in range(0, len(pixels), 4):
                             for c in range(3):
-                                pixels[k+c] = .035 + (pixels[k+c] - .035) * .30
+                                pixels[k+c] = .012 + max(0.0, pixels[k+c] - .035) * .075
                         buf = gpu.types.Buffer('FLOAT', len(pixels), pixels)
                         empty_texture = gpu.types.GPUTexture((96,96), format='RGBA16F', data=buf)
                         self.shaders['empty_slot_texture'] = empty_texture
@@ -5525,7 +5653,7 @@ class _GridRuntime:
             for i in range(len(visible), self.capacity):
                 x = left+8+(i%cols)*tile
                 y = header_top-32-(i//cols+1)*row_height
-                rect(x+3,y+3,tile-6,row_height-6,(.105,.105,.105,1))
+                rect(x+3,y+3,tile-6,row_height-6,(.085,.085,.085,1))
                 if empty_texture is not None:
                     side = tile-32
                     a,b = x+(tile-side)/2,y+24
@@ -5533,7 +5661,7 @@ class _GridRuntime:
                     batch = batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+side,b),(a+side,b+side),(a,b+side)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
                     gpu.state.blend_set('NONE')
                     sh.bind(); sh.uniform_sampler('image',empty_texture); batch.draw(sh)
-                text(x+8,y+8,'Empty',12,(.36,.36,.36,1))
+                text(x+8,y+8,'Empty',12,(.30,.30,.30,1))
             if names_only:
                 for i, mat in enumerate(visible):
                     x = left+8+(i%cols)*tile
@@ -6127,7 +6255,7 @@ def _preview_cache_updates(scene, depsgraph):
         try: grid.redraw()
         except (ReferenceError,RuntimeError): pass
 
-classes = (CME_OT_extra_maps, CME_OT_apply_extra_map, CME_OT_bake_vertex_displacement, CME_OT_open_uv_window, CME_OT_rename_slot_material, CME_OT_vertex_blend_apply_top, CME_OT_vertex_blend, CME_OT_assign_grid_shortcut, CME_OT_grid_layout, CME_OT_custom_properties_popup, CME_OT_assign_grid_slot, CME_OT_edit_material_slot, CME_OT_material_slots_popup, CME_OT_alpha_source, CME_OT_ao_settings, CME_OT_remove_ao, CME_OT_orm_settings, CME_OT_remove_orm, CME_Preferences, CME_OT_quick_color, CME_OT_browse_channel_image, CME_OT_open_channel_image, CME_OT_choose_channel_image, CME_OT_remove_texture, CME_OT_disconnect_channel, CME_OT_reload_texture, CME_OT_override, CME_OT_isolate, CME_OT_clean_slots, CME_OT_copy_properties, CME_OT_paste_properties, CME_Slot, CME_OT_drop_material, CME_OT_detach, CME_OT_grid, CME_OT_grid_single_key, CME_OT_batch, CME_OT_action, CME_OT_assign_material, CME_OT_remove_all_materials, CME_OT_select_faces, CME_OT_material_options, CME_OT_preview, CME_OT_delete, CME_OT_refresh_previews, CME_MT_material_context, CME_PT_view, CME_PT_shader)
+classes = (CME_OT_texture_mapping, CME_OT_extra_maps, CME_OT_apply_extra_map, CME_OT_bake_vertex_displacement, CME_OT_open_uv_window, CME_OT_rename_slot_material, CME_OT_vertex_blend_apply_top, CME_OT_vertex_blend, CME_OT_assign_grid_shortcut, CME_OT_grid_layout, CME_OT_custom_properties_popup, CME_OT_assign_grid_slot, CME_OT_edit_material_slot, CME_OT_material_slots_popup, CME_OT_alpha_source, CME_OT_ao_settings, CME_OT_remove_ao, CME_OT_orm_settings, CME_OT_remove_orm, CME_Preferences, CME_OT_quick_color, CME_OT_browse_channel_image, CME_OT_open_channel_image, CME_OT_choose_channel_image, CME_OT_remove_texture, CME_OT_disconnect_channel, CME_OT_reload_texture, CME_OT_override, CME_OT_isolate, CME_OT_clean_slots, CME_OT_copy_properties, CME_OT_paste_properties, CME_Slot, CME_OT_drop_material, CME_OT_detach, CME_OT_grid, CME_OT_grid_single_key, CME_OT_batch, CME_OT_action, CME_OT_assign_material, CME_OT_remove_all_materials, CME_OT_select_faces, CME_OT_material_options, CME_OT_preview, CME_OT_delete, CME_OT_refresh_previews, CME_MT_material_context, CME_PT_view, CME_PT_shader)
 def register():
     for cls in classes: bpy.utils.register_class(cls)
     _register_keymaps()

@@ -39,19 +39,32 @@ def displacement_values(mesh, mat, corners, vertices, uv, image_cache):
             image = n.image
             if image is None or image.source not in {'FILE','GENERATED'} or n.projection != 'FLAT':
                 raise ValueError('Only ordinary 2D image textures are supported (no UDIM, movies or procedural mapping)')
-            sample_uv = uv
-            if n.inputs['Vector'].is_linked:
-                link = n.inputs['Vector'].links[0]
-                if link.from_node.type == 'UVMAP':
-                    name = link.from_node.uv_map
-                    if name:
-                        layer = mesh.uv_layers.get(name)
-                        if layer is None: raise ValueError('Missing UV map: '+name)
-                        arr = np.empty(len(mesh.loops)*2, dtype=np.float32)
-                        layer.data.foreach_get('uv', arr)
-                        sample_uv = arr.reshape(-1,2)[corners]
-                elif link.from_node.type != 'TEX_COORD' or link.from_socket.name != 'UV':
-                    raise ValueError('Displacement conversion requires direct UV mapping')
+            def mapped_uv(socket, depth=0):
+                if depth > 16: raise ValueError('UV mapping chain too complex')
+                if not socket.is_linked: return uv
+                link = socket.links[0]; node = link.from_node
+                if node.type == 'UVMAP':
+                    if not node.uv_map: return uv
+                    layer = mesh.uv_layers.get(node.uv_map)
+                    if layer is None: raise ValueError('Missing UV map: '+node.uv_map)
+                    arr = np.empty(len(mesh.loops)*2, dtype=np.float32)
+                    layer.data.foreach_get('uv', arr)
+                    return arr.reshape(-1,2)[corners]
+                if node.type == 'TEX_COORD' and link.from_socket.name == 'UV': return uv
+                if node.type == 'MAPPING' and node.vector_type == 'POINT':
+                    if any(node.inputs[k].is_linked for k in ('Scale','Rotation','Location')):
+                        raise ValueError('Linked mapping parameters are not supported')
+                    sx, sy, sz = node.inputs['Scale'].default_value
+                    rx, ry, rz = node.inputs['Rotation'].default_value
+                    tx, ty, tz = node.inputs['Location'].default_value
+                    if abs(rx)>1e-7 or abs(ry)>1e-7 or abs(tz)>1e-7:
+                        raise ValueError('Only planar UV Mapping transforms are supported')
+                    coords = mapped_uv(node.inputs['Vector'], depth+1)
+                    x,y = coords[:,0]*sx, coords[:,1]*sy
+                    c,d = np.cos(rz), np.sin(rz)
+                    return np.column_stack((c*x-d*y+tx,d*x+c*y+ty))
+                raise ValueError('Displacement conversion requires supported UV mapping')
+            sample_uv = mapped_uv(n.inputs['Vector'])
             ik = image.as_pointer()
             if ik not in image_cache:
                 w,h = image.size[:]
