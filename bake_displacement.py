@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Evaluate the generated scalar displacement graph on mesh corners."""
+"""Evaluate supported scalar displacement graphs on mesh corners."""
 import numpy as np
 
 
@@ -10,7 +10,7 @@ def displacement_values(mesh, mat, corners, vertices, uv, image_cache):
     if not output or not output.inputs['Displacement'].is_linked:
         return None
     disp = output.inputs['Displacement'].links[0].from_node
-    if disp.type != 'DISPLACEMENT' or disp.label != 'Vertex Blend | Displacement':
+    if disp.type != 'DISPLACEMENT':
         raise ValueError(f'{mat.name}: unsupported displacement graph')
     cache = {}
     def scalar(a):
@@ -39,8 +39,19 @@ def displacement_values(mesh, mat, corners, vertices, uv, image_cache):
             image = n.image
             if image is None or image.source not in {'FILE','GENERATED'} or n.projection != 'FLAT':
                 raise ValueError('Only ordinary 2D image textures are supported (no UDIM, movies or procedural mapping)')
-            if not n.inputs['Vector'].is_linked or n.inputs['Vector'].links[0].from_node.type != 'TEX_COORD' or n.inputs['Vector'].links[0].from_socket.name != 'UV':
-                raise ValueError('Displacement conversion requires direct UV mapping')
+            sample_uv = uv
+            if n.inputs['Vector'].is_linked:
+                link = n.inputs['Vector'].links[0]
+                if link.from_node.type == 'UVMAP':
+                    name = link.from_node.uv_map
+                    if name:
+                        layer = mesh.uv_layers.get(name)
+                        if layer is None: raise ValueError('Missing UV map: '+name)
+                        arr = np.empty(len(mesh.loops)*2, dtype=np.float32)
+                        layer.data.foreach_get('uv', arr)
+                        sample_uv = arr.reshape(-1,2)[corners]
+                elif link.from_node.type != 'TEX_COORD' or link.from_socket.name != 'UV':
+                    raise ValueError('Displacement conversion requires direct UV mapping')
             ik = image.as_pointer()
             if ik not in image_cache:
                 w,h = image.size[:]
@@ -49,7 +60,7 @@ def displacement_values(mesh, mat, corners, vertices, uv, image_cache):
                 a = np.empty(w*h*4, dtype=np.float32); image.pixels.foreach_get(a)
                 image_cache[ik] = a.reshape(h,w,4)
             a = image_cache[ik]; h,w = a.shape[:2]
-            x=uv[:,0]*w-.5; y=uv[:,1]*h-.5
+            x=sample_uv[:,0]*w-.5; y=sample_uv[:,1]*h-.5
             def fetch(ix,iy):
                 if n.extension == 'REPEAT': return a[iy%h,ix%w]
                 if n.extension == 'EXTEND': return a[np.clip(iy,0,h-1),np.clip(ix,0,w-1)]

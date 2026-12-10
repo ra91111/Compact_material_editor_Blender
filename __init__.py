@@ -2764,8 +2764,8 @@ for _i in range(1,5):
 
 class CME_OT_bake_vertex_displacement(Operator):
     bl_idname = 'cme.bake_vertex_displacement'
-    bl_label = 'Copy Vertex Displacement to Geometry'
-    bl_description = 'Create a separate mesh with the current vertex-blended shader displacement applied to its vertices'
+    bl_label = 'Copy Displacement to Geometry'
+    bl_description = 'Create a separate mesh with the current shader displacement applied to its vertices'
     bl_options = {'REGISTER', 'UNDO'}
 
     use_modifiers: bpy.props.BoolProperty(name='Use Evaluated Mesh', default=True, description='Include the current viewport modifiers in the copy')
@@ -2800,7 +2800,7 @@ class CME_OT_bake_vertex_displacement(Operator):
             slots=np.repeat(pi,totals)
             sums=np.zeros(nv,dtype=np.float64); counts=np.bincount(vi,minlength=nv); changed=[]; images={}
             for i,mat in enumerate(mesh.materials):
-                if not mat or not mat.get('cme_vertex_blend_mode') or not mat.node_tree: continue
+                if not mat or not mat.node_tree: continue
                 corners=np.flatnonzero(slots==i)
                 if not len(corners): continue
                 # Limit intermediate arrays while sharing the image buffers.
@@ -2811,7 +2811,7 @@ class CME_OT_bake_vertex_displacement(Operator):
                     if result is None: break
                     np.add.at(sums,vi[c],result); used=True
                 if used: changed.append(i)
-            if not changed: raise ValueError('No generated vertex-blend displacement found on this mesh')
+            if not changed: raise ValueError('No supported material displacement found on this mesh')
             offsets=np.divide(sums,counts,out=np.zeros_like(sums),where=counts>0)
             coords=np.empty(nv*3,dtype=np.float32); normals=np.empty_like(coords)
             mesh.vertices.foreach_get('co',coords); mesh.vertices.foreach_get('normal',normals)
@@ -2841,7 +2841,7 @@ def draw_shader_inputs(layout, mat):
     scene = bpy.context.scene
     layout.enabled = bool(mat.is_editable)
     layout.operator('cme.vertex_blend',text='Edit Vertex Paint Blend' if material(bpy.context.scene) and material(bpy.context.scene).get('cme_vertex_blend_mode') else 'New Vertex Paint Blend')
-    if mat.get('cme_vertex_blend_mode'):
+    if (output := _material_output(mat)) and output.inputs['Displacement'].is_linked:
         layout.operator('cme.bake_vertex_displacement', icon='MESH_DATA')
     layout.prop(scene, 'cme_shader_mode', expand=True)
     if principled(mat):
@@ -3029,7 +3029,7 @@ def _draw_surface_settings(layout, mat):
         if not _draw_available_prop(box, getattr(mat, 'cycles', None), ('displacement_method',), 'Displacement'):
             box.label(text='Displacement mode unavailable', icon='INFO')
     _draw_available_prop(box, mat, ('max_vertex_displacement',), 'Max Distance')
-    if mat.get('cme_vertex_blend_mode'):
+    if (output := _material_output(mat)) and output.inputs['Displacement'].is_linked:
         box.operator('cme.bake_vertex_displacement', icon='MESH_DATA')
     if not _draw_available_prop(box, mat, ('use_transparent_shadow', 'use_transparent_shadows'), 'Transparent Shadows'):
         _draw_available_prop(box, getattr(mat, 'cycles', None), ('use_transparent_shadow',), 'Transparent Shadows')
