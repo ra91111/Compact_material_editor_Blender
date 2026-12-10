@@ -848,6 +848,10 @@ def _update_grid_key(self, context):
     _restore_grid_binding(context, self.grid_key)
 
 
+def _update_uv_key(self, context):
+    _restore_grid_binding(context, self.grid_key)
+
+
 class CME_OT_assign_grid_shortcut(Operator):
     bl_idname = 'cme.assign_grid_shortcut'
     bl_label = 'Assign Grid Shortcut'
@@ -892,10 +896,19 @@ def _grid_shortcut_context_menu(self, context):
 class CME_Preferences(bpy.types.AddonPreferences):
     bl_idname = __package__ or __name__
     grid_key: bpy.props.EnumProperty(name='Shortcut Key', items=_GRID_KEYS, default='NONE', update=_update_grid_key)
+    uv_key: bpy.props.EnumProperty(name='UV Editor Shortcut', items=_GRID_KEYS, default='NONE', update=_update_uv_key)
+    uv_ctrl: BoolProperty(name='Ctrl', default=False, update=_update_uv_key)
+    uv_shift: BoolProperty(name='Shift', default=False, update=_update_uv_key)
+    uv_alt: BoolProperty(name='Alt', default=False, update=_update_uv_key)
     auto_native_previews: BoolProperty(name='Automatically Render Material Previews', default=False, description='Enable automatic native preview jobs; may stall with remote textures. Manual refresh remains available')
     def draw(self, context):
         self.layout.prop(self, 'grid_key', text='Material Grid Shortcut')
         self.layout.operator('cme.assign_grid_shortcut', text='Assign / Restore Grid Shortcut', icon='KEYINGSET')
+        box = self.layout.box()
+        box.label(text='Open UV Editor Window')
+        box.prop(self, 'uv_key', text='Key')
+        row = box.row(align=True)
+        for prop in ('uv_ctrl', 'uv_shift', 'uv_alt'): row.prop(self, prop, toggle=True)
         self.layout.prop(self, 'auto_native_previews')
         self.layout.label(text='Previews are cached in memory; no background disk scans')
 
@@ -1746,7 +1759,7 @@ def _refresh_texture_material(mat):
     identity = _preview_identity(mat)
     _forget_preview(identity)
     for grid in list(_grid_instances):
-        if grid.closed or grid.live_context() is None: continue
+        if grid.closed or grid.live_context() is None or grid.scene.cme_text_tiles: continue
         key = (mat.name, mat.as_pointer())
         if key not in grid.preview_signatures: continue
         _mark_grid_preview_dirty(grid, mat, key, monotonic())
@@ -1970,35 +1983,217 @@ def draw_image_buttons(layout, mat, node=None, channel=''):
 
 
 # Vertex blend creation and explicit editing of existing generated materials.
-_BLEND_CHANNELS = ('Base Color','Normal','Roughness','Metallic','Alpha','Height')
+_BLEND_CHANNELS = ('Base Color','Normal','Roughness','Metallic','Alpha','Height','ORM Packed','Ambient Occlusion','Displacement')
+
+# Temporary scalar preview nodes are created only when a slider changes.
+_vertex_live_sessions = {}
+
+def _vertex_live_restore(token):
+    state = _vertex_live_sessions.pop(token, None)
+    if not state: return
+    mat = bpy.data.materials.get(state['name'])
+    if not mat or str(mat.session_uid) != state['uid'] or not mat.node_tree: return
+    tree = mat.node_tree
+    for dest_name, idx, temp_name, source_name, source_idx, original in state['patches'].values():
+        dest = tree.nodes.get(dest_name); temp = tree.nodes.get(temp_name)
+        if dest and temp:
+            sock = dest.inputs[idx]
+            if sock.is_linked and sock.links[0].from_node == temp:
+                tree.links.remove(sock.links[0])
+                source = tree.nodes.get(source_name) if source_name else None
+                if source: tree.links.new(source.outputs[source_idx], sock)
+                else: sock.default_value = original
+            tree.nodes.remove(temp)
+    for name in state.get('extra_nodes', ()):
+        node = tree.nodes.get(name)
+        if node: tree.nodes.remove(node)
+    for name, value in state.get('height_original', {}).items():
+        node = tree.nodes.get(name)
+        if node and node.type == 'VALUE': node.outputs[0].default_value = value
+    mat.node_tree.update_tag(); mat.update_tag()
+
+
+def _vertex_live_color_normal(self, state, tree, by_label, order):
+    nodes = tree.nodes
+    for j,i in enumerate(order):
+        for k,ch in ((0,'Base Color'),(1,'Normal')):
+            if getattr(self,f'path_{i}_{k}').strip() or getattr(self,f'image_{i}_{k}') != state['images'][i,k]: continue
+            key=(i,k)
+            factor=tuple(v*getattr(self,f'brightness_{i}') for v in getattr(self,f'tint_{i}'))+(1.0,) if k==0 else getattr(self,f'intensity_{i}_1')
+            if key not in state['patches'] and factor==state['appearance'][key]: continue
+            if key not in state['patches']:
+                dest=by_label.get(f'{ch} Blend {max(1,j)}')
+                if not dest or dest.type!='MIX_RGB': continue
+                idx=1 if j==0 else 2
+                sock=dest.inputs[idx]
+                source=sock.links[0].from_socket if sock.is_linked else None
+                old_name=source.node.name if source else ''
+                old_idx=list(source.node.outputs).index(source) if source else 0
+                original=tuple(sock.default_value)
+                tex=by_label.get(f'Layer {i} - {ch}')
+                if k==1 and not tex: continue
+                if k==0:
+                    temp=nodes.new('ShaderNodeMixRGB'); temp.blend_type='MULTIPLY'; temp.inputs[0].default_value=1.0
+                    if tex: tree.links.new(tex.outputs['Color'],temp.inputs[1])
+                    else: temp.inputs[1].default_value=(.8,.8,.8,1)
+                    temp.inputs[2].default_value=factor
+                else:
+                    delta=nodes.new('ShaderNodeVectorMath'); delta.operation='SUBTRACT'; delta.inputs[1].default_value=(.5,.5,1)
+                    scale=nodes.new('ShaderNodeVectorMath'); scale.operation='SCALE'; scale.inputs['Scale'].default_value=factor
+                    temp=nodes.new('ShaderNodeVectorMath'); temp.operation='ADD'; temp.inputs[1].default_value=(.5,.5,1)
+                    for extra in (delta,scale):
+                        extra.label='Live Preview | Normal'; state['extra_nodes'].append(extra.name)
+                    tree.links.new(tex.outputs['Color'],delta.inputs[0]); tree.links.new(delta.outputs['Vector'],scale.inputs[0]); tree.links.new(scale.outputs['Vector'],temp.inputs[0])
+                    state['normal_scales'][key]=scale.name
+                temp.label=f'Live Preview | Layer {i} {ch}'
+                temp.location=(dest.location.x-220,dest.location.y-180)
+                state['patches'][key]=(dest.name,idx,temp.name,old_name,old_idx,original)
+                tree.links.new(temp.outputs[0],sock)
+            temp=nodes.get(state['patches'][key][2])
+            if not temp: continue
+            if k==0: temp.inputs[2].default_value=factor
+            else:
+                scale=nodes.get(state['normal_scales'][key])
+                if scale: scale.inputs['Scale'].default_value=factor
+    if self.height_lerp and state['height_lerp']:
+        for label,prop in (('Height Influence','height_strength'),('Transition Width','height_transition'),('Paint Response','height_response')):
+            node=by_label.get(label)
+            if node and node.type=='VALUE':
+                value=getattr(self,prop)
+                if abs(node.outputs[0].default_value-value)>1e-6:
+                    state['height_original'].setdefault(node.name,node.outputs[0].default_value)
+                    node.outputs[0].default_value=value
+
+
+def _vertex_live_update(self, context):
+    state = _vertex_live_sessions.get(self.live_token)
+    if not state: return
+    mat = bpy.data.materials.get(state['name'])
+    if not mat or str(mat.session_uid) != state['uid'] or not mat.node_tree: return
+    if self.blend_mode != state['mode']: return
+    tree = mat.node_tree; nodes = tree.nodes
+    by_label = {n.label:n for n in nodes if n.label}
+    order = (4,1,2,3) if state['mode']=='RGBW' else (1,2,3) if state['mode']=='RGB' else (1,2)
+    _vertex_live_color_normal(self,state,tree,by_label,order)
+    for j,i in enumerate(order):
+        for k,ch in ((2,'Roughness'),(3,'Metallic')):
+            key=(i,k)
+            # Image and inversion changes are structural; apply those on OK.
+            if any(getattr(self,f'path_{i}_{c}').strip() or getattr(self,f'image_{i}_{c}') != state['images'][i,c] for c in (k,6)): continue
+            if getattr(self,f'invert_{i}_{k}') != state['invert'][i,k]: continue
+            strength=getattr(self,f'intensity_{i}_{k}'); offset=getattr(self,f'offset_{i}_{k}')
+            use_metal=getattr(self,f'orm_metal_{i}')
+            original=state['values'][i,k]
+            if key not in state['patches'] and (strength,offset,use_metal)==original: continue
+            if key not in state['patches']:
+                dest=by_label.get(f'{ch} Blend {max(1,j)}')
+                if not dest or dest.type!='MIX' or dest.data_type!='FLOAT': continue
+                idx=2 if j==0 else 3
+                sock=dest.inputs[idx]
+                source=sock.links[0].from_socket if sock.is_linked else None
+                old_name=source.node.name if source else ''
+                old_idx=list(source.node.outputs).index(source) if source else 0
+                old_value=sock.default_value
+                raw=source
+                if raw and raw.node.label==f'Layer {i} - {ch} Adjustment' and raw.node.inputs[0].is_linked:
+                    raw=raw.node.inputs[0].links[0].from_socket
+                separate=bool(state['images'][i,k])
+                packed=by_label.get(f'Layer {i} - ORM Channels') if not separate else None
+                if packed and k==3 and raw is None:
+                    raw=packed.outputs['Blue']
+                    # Disabled ORM metallic may have no inversion node in the original graph.
+                    if state['invert'][i,k]: continue
+                if raw and raw.node.label.endswith('(default)'): raw=None
+                temp=nodes.new('ShaderNodeMath'); temp.operation='MULTIPLY_ADD'; temp.use_clamp=True
+                temp.label=f'Live Preview | Layer {i} {ch}'; temp.location=(dest.location.x-220,dest.location.y-180)
+                if raw: tree.links.new(raw,temp.inputs[0])
+                else: temp.inputs[0].default_value=.5 if k==2 else 0.0
+                tree.links.new(temp.outputs[0],sock)
+                state['patches'][key]=(dest.name,idx,temp.name,old_name,old_idx,old_value)
+            temp=nodes.get(state['patches'][key][2])
+            if not temp: continue
+            packed=bool(state['images'][i,6]) and not state['images'][i,k]
+            disabled=k==3 and packed and not use_metal
+            temp.inputs[1].default_value=0.0 if disabled else strength
+            temp.inputs[2].default_value=0.0 if disabled else offset
+    for j,i in enumerate(order):
+        key=(i,7)
+        if any(getattr(self,f'path_{i}_{c}').strip() or getattr(self,f'image_{i}_{c}') != state['images'][i,c] for c in (6,7)): continue
+        strength=getattr(self,f'ao_strength_{i}')
+        if key not in state['patches'] and strength==state['ao_strength'][i]: continue
+        if key not in state['patches']:
+            dest=by_label.get(f'ORM AO Blend {max(1,j)}')
+            if not dest or dest.type!='MIX' or dest.data_type!='FLOAT': continue
+            idx=2 if j==0 else 3
+            sock=dest.inputs[idx]
+            source=sock.links[0].from_socket if sock.is_linked else None
+            if source is None: continue
+            raw=source
+            if raw.node.label==f'Layer {i} - AO Adjustment' and raw.node.inputs[0].is_linked:
+                raw=raw.node.inputs[0].links[0].from_socket
+            temp=nodes.new('ShaderNodeMath'); temp.operation='MULTIPLY_ADD'; temp.use_clamp=True
+            temp.label=f'Live Preview | Layer {i} AO'; temp.location=(dest.location.x-220,dest.location.y-180)
+            tree.links.new(raw,temp.inputs[0])
+            state['patches'][key]=(dest.name,idx,temp.name,source.node.name,list(source.node.outputs).index(source),sock.default_value)
+            tree.links.new(temp.outputs[0],sock)
+        temp=nodes.get(state['patches'][key][2])
+        if temp:
+            temp.inputs[1].default_value=strength
+            temp.inputs[2].default_value=1.0-strength
+    disp_values=[('Vertex Displacement Scale',self.displacement_scale)]
+    for i in order:
+        if getattr(self,f'path_{i}_8').strip() or getattr(self,f'image_{i}_8') != state['images'][i,8] or getattr(self,f'disp_invert_{i}') != state['disp_invert'][i]: continue
+        disp_values.extend(((f'Layer {i} - Displacement Strength',getattr(self,f'disp_strength_{i}')),(f'Layer {i} - Displacement Midlevel',getattr(self,f'disp_mid_{i}'))))
+    for label,value in disp_values:
+        node=by_label.get(label)
+        if node and node.type=='VALUE' and abs(node.outputs[0].default_value-value)>1e-6:
+            state['height_original'].setdefault(node.name,node.outputs[0].default_value)
+            node.outputs[0].default_value=value
+    tree.update_tag(); mat.update_tag()
 
 class CME_OT_vertex_blend(Operator):
     bl_idname = 'cme.vertex_blend'
     bl_label = 'Vertex Paint Blend Material'
     bl_options = {'UNDO'}
-    blend_mode: bpy.props.EnumProperty(name='Blend Mode',items=[('RGB','RGB - 3 layers','Normalized RGB weights'),('ALPHA','Alpha - 2 layers','Vertex alpha interpolates layer 1 and 2')],default='RGB')
+    live_token: bpy.props.StringProperty(default='',options={'HIDDEN','SKIP_SAVE'})
+    blend_mode: bpy.props.EnumProperty(name='Blend Mode',items=[('RGBW','RGB + White - 4 layers','White or black base, plus red, green and blue painted layers'),('RGB','RGB - 3 layers','Normalized RGB weights'),('ALPHA','Alpha - 2 layers','Vertex alpha interpolates layer 1 and 2')],default='RGBW')
     attribute: bpy.props.StringProperty(name='Color Attribute',default='BlendMask')
     material_name: bpy.props.StringProperty(name='Material Name',default='Vertex Blend')
     existing_material: bpy.props.StringProperty(default='',options={'HIDDEN','SKIP_SAVE'})
     assign: bpy.props.BoolProperty(name='Assign to Active Mesh Slot',default=True)
-    height_lerp: bpy.props.BoolProperty(name='Height Lerp',description='Use height maps to shape the vertex-painted transitions',default=False)
-    height_strength: bpy.props.FloatProperty(name='Height Influence',default=1.0,min=0.0,max=4.0)
-    height_transition: bpy.props.FloatProperty(name='Transition Width',default=0.15,min=0.01,max=1.0)
+    height_lerp: bpy.props.BoolProperty(name='Height Blend (Optimized)',description='Use compact shared height masks to shape vertex-painted transitions',default=False)
+    height_strength: bpy.props.FloatProperty(name='Height Influence',default=1.0,min=0.0,max=4.0,update=_vertex_live_update)
+    height_transition: bpy.props.FloatProperty(name='Transition Width',default=0.15,min=0.01,max=1.0,update=_vertex_live_update)
     height_method: bpy.props.EnumProperty(name='Height Method',items=[('BASE','Underlying Height','Higher underlying areas resist the overlay; ideal for plaster over bricks'),('RELATIVE','Both Heights','Compare the height of both layers'),('OVERLAY','Overlay Height','Higher overlay areas appear first')],default='BASE')
-    height_response: bpy.props.FloatProperty(name='Paint Response',description='Higher values give more brush buildup before the overlay covers the underlying material; 1 is the original response',default=2.5,min=0.25,max=6.0)
+    height_response: bpy.props.FloatProperty(name='Paint Response',description='Higher values give more brush buildup before the overlay covers the underlying material; 1 is the original response',default=2.5,min=0.25,max=6.0,update=_vertex_live_update)
     height_invert: bpy.props.BoolProperty(name='Invert Heights',default=False)
     height_debug: bpy.props.BoolProperty(name='Preview Blend Mask',description='Show the final layer weights as unlit RGB (or grayscale in Alpha mode)',default=False)
 
+    displacement_scale: bpy.props.FloatProperty(name='Displacement Scale',default=0.01,min=0.0,soft_max=0.2,subtype='DISTANCE',update=_vertex_live_update)
+
     def invoke(self,context,event):
+        self.live_token=''
+        self.displacement_scale=0.01
         mat=material(context.scene)
         self.existing_material=''
-        self.blend_mode='RGB'; self.attribute='BlendMask'; self.material_name='Vertex Blend'
+        self.blend_mode='RGBW'; self.attribute='BlendMask'; self.material_name='Vertex Blend'
         self.assign=True; self.height_lerp=False; self.height_strength=1.0; self.height_transition=0.15
         self.height_method='BASE'; self.height_invert=False; self.height_debug=False; self.height_response=2.5
-        for i in range(1,4):
+        for i in range(1,5):
+            setattr(self,f'tint_{i}',(1.0,1.0,1.0))
+            setattr(self,f'brightness_{i}',1.0)
+            setattr(self,f'orm_metal_{i}',True)
+            setattr(self,f'ao_strength_{i}',1.0)
+            setattr(self,f'disp_strength_{i}',1.0)
+            setattr(self,f'disp_mid_{i}',0.5)
+            setattr(self,f'disp_invert_{i}',False)
+            for k in (2,3): setattr(self,f'offset_{i}_{k}',0.0)
+            for k in (1,2,3):
+                setattr(self,f'intensity_{i}_{k}',1.0)
             for k in range(len(_BLEND_CHANNELS)):
                 setattr(self,f'image_{i}_{k}',''); setattr(self,f'path_{i}_{k}','')
-        if mat and mat.node_tree and mat.get('cme_vertex_blend_mode') in {'RGB','ALPHA'}:
+                if 2<=k<=5: setattr(self,f'invert_{i}_{k}',False)
+        if mat and mat.node_tree and mat.get('cme_vertex_blend_mode') in {'RGBW','RGB','ALPHA'}:
             if not mat.is_editable:
                 self.report({'ERROR'},'This blend material is read-only'); return {'CANCELLED'}
             self.existing_material=mat.name
@@ -2007,10 +2202,24 @@ class CME_OT_vertex_blend(Operator):
             self.attribute=mat.get('cme_vertex_blend_attribute','BlendMask')
             self.height_lerp=bool(mat.get('cme_vertex_height_lerp',False))
             self.assign=False
+            self.displacement_scale=float(mat.get('cme_vertex_displacement_scale',0.01))
             self.height_method=mat.get('cme_vertex_height_method','BASE')
             self.height_response=float(mat.get('cme_vertex_height_response',2.5))
             self.height_invert=bool(mat.get('cme_vertex_height_invert',False))
             self.height_debug=bool(mat.get('cme_vertex_height_debug',False))
+            for i in range(1,5):
+                setattr(self,f'tint_{i}',tuple(mat.get(f'cme_vertex_tint_{i}',(1.0,1.0,1.0))))
+                setattr(self,f'brightness_{i}',float(mat.get(f'cme_vertex_brightness_{i}',1.0)))
+                setattr(self,f'orm_metal_{i}',bool(mat.get(f'cme_vertex_orm_metal_{i}',True)))
+                setattr(self,f'ao_strength_{i}',float(mat.get(f'cme_vertex_ao_strength_{i}',1.0)))
+                setattr(self,f'disp_strength_{i}',float(mat.get(f'cme_vertex_disp_strength_{i}',1.0)))
+                setattr(self,f'disp_mid_{i}',float(mat.get(f'cme_vertex_disp_mid_{i}',0.5)))
+                setattr(self,f'disp_invert_{i}',bool(mat.get(f'cme_vertex_disp_invert_{i}',False)))
+                for k in (2,3): setattr(self,f'offset_{i}_{k}',float(mat.get(f'cme_vertex_offset_{i}_{k}',0.0)))
+                for k in (1,2,3):
+                    setattr(self,f'intensity_{i}_{k}',float(mat.get(f'cme_vertex_intensity_{i}_{k}',1.0)))
+                for k in range(2,6):
+                    setattr(self,f'invert_{i}_{k}',bool(mat.get(f'cme_vertex_invert_{i}_{k}',False)))
             nodes=mat.node_tree.nodes
             for node in nodes:
                 if node.type=='VERTEX_COLOR' and node.label=='Vertex Paint Mask':
@@ -2022,11 +2231,28 @@ class CME_OT_vertex_blend(Operator):
                 elif node.type=='VALUE' and node.label=='Transition Width':
                     self.height_transition=node.outputs[0].default_value
                 elif node.type=='TEX_IMAGE' and node.image:
-                    for i in range(1,4):
+                    for i in range(1,5):
                         for k,ch in enumerate(_BLEND_CHANNELS):
                             if node.label==f'Layer {i} - {ch}':
                                 setattr(self,f'image_{i}_{k}',node.image.name)
-        return context.window_manager.invoke_props_dialog(self,width=920)
+        if self.existing_material:
+            token=str(monotonic())
+            self.live_token=token
+            _vertex_live_sessions[token]={'name':mat.name,'uid':str(mat.session_uid),'mode':self.blend_mode,'patches':{},'extra_nodes':[], 'normal_scales':{}, 'height_original':{}, 'height_lerp':self.height_lerp,
+                'appearance':{(i,k): (tuple(v*getattr(self,f'brightness_{i}') for v in getattr(self,f'tint_{i}'))+(1.0,) if k==0 else getattr(self,f'intensity_{i}_1')) for i in range(1,5) for k in (0,1)},
+                'images':{(i,k):getattr(self,f'image_{i}_{k}') for i in range(1,5) for k in (0,1,2,3,6,7,8)},
+                'disp_invert':{i:getattr(self,f'disp_invert_{i}') for i in range(1,5)},
+                'ao_strength':{i:getattr(self,f'ao_strength_{i}') for i in range(1,5)},
+                'invert':{(i,k):getattr(self,f'invert_{i}_{k}') for i in range(1,5) for k in (2,3)},
+                'values':{(i,k):(getattr(self,f'intensity_{i}_{k}'),getattr(self,f'offset_{i}_{k}'),getattr(self,f'orm_metal_{i}')) for i in range(1,5) for k in (2,3)}}
+        result=context.window_manager.invoke_props_dialog(self,width=1180 if self.blend_mode=='RGBW' else 1000)
+        if 'RUNNING_MODAL' not in result: _vertex_live_restore(self.live_token)
+        return result
+
+    def cancel(self,context):
+        _vertex_live_restore(self.live_token)
+        self.live_token=''
+
 
     def draw(self,context):
         l=self.layout
@@ -2041,12 +2267,13 @@ class CME_OT_vertex_blend(Operator):
             l.prop(self,'height_response',slider=True)
             l.label(text='Higher Paint Response = slower coverage; 1 = original response.')
             row=l.row(align=True); row.prop(self,'height_invert'); row.prop(self,'height_debug')
-            l.label(text='Underlying Height: assign brick height to layer 1; paint layer 2 to cover mortar first.')
-            if self.height_method=='BASE' and not (self.image_1_5 or self.path_1_5): l.label(text='Layer 1 height is missing; assign it for a textured transition.',icon='ERROR')
-        l.label(text='RGB: black defaults to layer 1. Alpha: 0 = layer 1, 1 = layer 2.' if self.blend_mode=='RGB' else 'Paint the color attribute alpha: 0 = layer 1, 1 = layer 2.')
+            base_i = 4 if self.blend_mode=='RGBW' else 1
+            l.label(text=f'Underlying Height: assign the base height to layer {base_i}.')
+            if self.height_method=='BASE' and not (getattr(self,f'image_{base_i}_5') or getattr(self,f'path_{base_i}_5')): l.label(text=f'Layer {base_i} height is missing; assign it for a textured transition.',icon='ERROR')
+        l.label(text={'RGBW':'White / black = Layer 4 base; paint pure red, green or blue for Layers 1–3.','RGB':'RGB: black defaults to layer 1.','ALPHA':'Paint alpha: 0 = layer 1, 1 = layer 2.'}[self.blend_mode])
         # Display every layer simultaneously in a compact channel matrix.
-        count = 3 if self.blend_mode == 'RGB' else 2
-        labels = ('Red', 'Green', 'Blue') if count == 3 else ('Alpha 0', 'Alpha 1')
+        count = {'RGBW':4,'RGB':3,'ALPHA':2}[self.blend_mode]
+        labels = ('Red','Green','Blue','White / Base') if count == 4 else ('Red', 'Green', 'Blue') if count == 3 else ('Alpha 0', 'Alpha 1')
         header = l.row(align=True)
         split = header.split(factor=0.16, align=True)
         split.label(text='Texture Channel')
@@ -2063,7 +2290,45 @@ class CME_OT_vertex_blend(Operator):
                 cell = columns.column(align=True)
                 cell.prop_search(self, f'image_{i}_{k}', bpy.data, 'images', text='')
                 cell.prop(self, f'path_{i}_{k}', text='')
+                if k==0:
+                    cell.prop(self,f'tint_{i}',text='Tint')
+                    cell.prop(self,f'brightness_{i}',text='Brightness',slider=True)
+                if 2<=k<=5:
+                    cell.prop(self,f'invert_{i}_{k}',text='Invert')
+                if k in (1,2,3):
+                    # Packed channels are controlled in their own row; the same
+                    # stored values apply to separate maps when they override ORM.
+                    has_orm=bool(getattr(self,f'image_{i}_6') or getattr(self,f'path_{i}_6').strip())
+                    has_separate=bool(getattr(self,f'image_{i}_{k}') or getattr(self,f'path_{i}_{k}').strip())
+                    if k==1 or not has_orm or has_separate:
+                        cell.prop(self,f'intensity_{i}_{k}',text='Intensity',slider=True)
+                        if k in (2,3): cell.prop(self,f'offset_{i}_{k}',text='Offset',slider=True)
+                    else: cell.label(text='Controlled in ORM below')
+                if k==8:
+                    cell.prop(self,f'disp_strength_{i}',text='Strength',slider=True)
+                    cell.prop(self,f'disp_mid_{i}',text='Midlevel',slider=True)
+                    cell.prop(self,f'disp_invert_{i}',text='Invert')
+                if k==7:
+                    sub=cell.column(align=True)
+                    sub.enabled=bool(getattr(self,f'image_{i}_7') or getattr(self,f'path_{i}_7').strip())
+                    sub.prop(self,f'ao_strength_{i}',text='AO Strength',slider=True)
+                if k==6:
+                    ao=cell.column(align=True)
+                    ao.enabled=bool(getattr(self,f'image_{i}_6') or getattr(self,f'path_{i}_6').strip()) and not bool(getattr(self,f'image_{i}_7') or getattr(self,f'path_{i}_7').strip())
+                    ao.prop(self,f'ao_strength_{i}',text='AO Strength',slider=True)
+                    cell.prop(self,f'orm_metal_{i}',text='Use ORM Metallic')
+                    for scalar,label in ((2,'Roughness'),(3,'Metallic')):
+                        separate=bool(getattr(self,f'image_{i}_{scalar}') or getattr(self,f'path_{i}_{scalar}').strip())
+                        sub=cell.column(align=True)
+                        sub.enabled=bool(getattr(self,f'image_{i}_6') or getattr(self,f'path_{i}_6').strip()) and not separate and (scalar==2 or getattr(self,f'orm_metal_{i}'))
+                        sub.prop(self,f'intensity_{i}_{scalar}',text=label+' ×',slider=True)
+                        sub.prop(self,f'offset_{i}_{scalar}',text=label+' Offset',slider=True)
+                    cell.label(text='Separate maps override ORM')
+        l.prop(self,'displacement_scale')
+        l.label(text='Displacement: missing maps are flat; enable Displacement and Bump in Material Settings for true geometry.')
         l.label(text='Choose a loaded image or browse a file (file path takes priority).')
+        l.label(text='ORM: Red = AO, Green = Roughness, Blue = Metallic. Separate maps override packed channels.')
+        l.label(text='Existing blend: tint, brightness, intensities and active height sliders preview live; texture/layout changes apply on OK.')
         l.label(text='Missing maps use neutral defaults.')
         if self.existing_material:
             l.label(text='Updates the same material; rebuilds its node graph. Manual node edits are replaced.',icon='INFO')
@@ -2071,6 +2336,8 @@ class CME_OT_vertex_blend(Operator):
             l.label(text='Creates a new material.')
 
     def execute(self,context):
+        _vertex_live_restore(self.live_token)
+        self.live_token=''
         ob=context.view_layer.objects.active
         if self.assign and (not ob or ob.type!='MESH' or ob.mode!='OBJECT' or not ob.is_editable or not ob.data.is_editable):
             self.report({'ERROR'},'Select an editable mesh in Object Mode, or disable assignment'); return {'CANCELLED'}
@@ -2080,9 +2347,9 @@ class CME_OT_vertex_blend(Operator):
         existing=bpy.data.materials.get(self.existing_material) if self.existing_material else None
         if self.existing_material and existing is None:
             self.report({'ERROR'},'Original material no longer exists; reopen the editor'); return {'CANCELLED'}
-        if existing and (not existing.is_editable or not existing.node_tree or existing.get('cme_vertex_blend_mode') not in {'RGB','ALPHA'}):
+        if existing and (not existing.is_editable or not existing.node_tree or existing.get('cme_vertex_blend_mode') not in {'RGBW','RGB','ALPHA'}):
             self.report({'ERROR'},'Existing blend material is no longer editable'); return {'CANCELLED'}
-        if self.height_lerp and not any(getattr(self,f'path_{i}_5').strip() or bpy.data.images.get(getattr(self,f'image_{i}_5')) for i in range(1,4 if self.blend_mode=='RGB' else 3)):
+        if self.height_lerp and not any(getattr(self,f'path_{i}_5').strip() or bpy.data.images.get(getattr(self,f'image_{i}_5')) for i in range(1,{'RGBW':5,'RGB':4,'ALPHA':3}[self.blend_mode])):
             self.report({'WARNING'},'Height Lerp requires at least one height image'); return {'CANCELLED'}
         mat=existing if existing else bpy.data.materials.new(self.material_name or 'Vertex Blend')
         mat.use_nodes=True
@@ -2102,18 +2369,31 @@ class CME_OT_vertex_blend(Operator):
                     if isinstance(v,(int,float)): m.inputs[j].default_value=v
                     else: link(v,m.inputs[j])
                 return m.outputs[0]
-            if self.blend_mode=='RGB':
+            if self.blend_mode in {'RGB','RGBW'}:
                 sep=n.new('ShaderNodeSeparateColor'); sep.mode='RGB'; sep.location=(-800,650); link(vc.outputs['Color'],sep.inputs[0])
                 r,g,b=[sep.outputs[x] for x in ('Red','Green','Blue')]
-                rg=math('ADD',r,g,650); total=math('ADD',rg,b,450)
-                factors=[math('DIVIDE',g,rg,250),math('DIVIDE',b,total,50)]
-                count=3
+                if self.blend_mode=='RGBW':
+                    # Remove the achromatic component. White and black both select base.
+                    low=math('MINIMUM',math('MINIMUM',r,g,1000),b,850)
+                    high=math('MAXIMUM',math('MAXIMUM',r,g,1300),b,1150)
+                    r,g,b=[math('SUBTRACT',v,low,650-j*180,-200) for j,v in enumerate((r,g,b))]
+                    base=math('SUBTRACT',1.0,math('SUBTRACT',high,low,1000,-200),850,50)
+                    br=math('ADD',base,r,650,50)
+                    brg=math('ADD',br,g,450,50)
+                    total=math('ADD',brg,b,250,50)
+                    factors=[math('DIVIDE',r,br,650,270),math('DIVIDE',g,brg,450,270),math('DIVIDE',b,total,250,270)]
+                    count=4
+                else:
+                    rg=math('ADD',r,g,650); total=math('ADD',rg,b,450)
+                    factors=[math('DIVIDE',g,rg,250),math('DIVIDE',b,total,50)]
+                    count=3
             else:
                 factors=[vc.outputs['Alpha']]; count=2
+            order = (4,1,2,3) if count==4 else tuple(range(1,count+1))
             # Every texture in a layer uses exactly the same UV coordinates.
             uv=n.new('ShaderNodeTexCoord'); uv.label='Shared UV Coordinates'; uv.location=(-2350,400)
             if self.height_lerp:
-                frame=n.new('NodeFrame'); frame.label='Height Lerp | Shared layer weights'
+                frame=n.new('NodeFrame'); frame.label='Fast Height Blend | Shared layer weights'
                 h_index=0
                 def hm(op,a,b,label):
                     nonlocal h_index
@@ -2135,67 +2415,282 @@ class CME_OT_vertex_blend(Operator):
                             image=image.copy(); image.colorspace_settings.name='Non-Color'
                         tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - Height'; tex.image=image; tex.location=(-1900,1700-(i-1)*350)
                         link(uv.outputs['UV'],tex.inputs['Vector'])
-                        gray=n.new('ShaderNodeRGBToBW'); gray.location=(-1600,1700-(i-1)*350); link(tex.outputs['Color'],gray.inputs[0]); heights.append(gray.outputs[0])
+                        gray=n.new('ShaderNodeRGBToBW'); gray.location=(-1600,1700-(i-1)*350); link(tex.outputs['Color'],gray.inputs[0])
+                        h=gray.outputs[0]
+                        if getattr(self,f'invert_{i}_5'):
+                            h=hm('SUBTRACT',1.0,h,f'Layer {i} - Invert Height')
+                        heights.append(h)
                     else: heights.append(0.5)
-                def clamp(v,label):
-                    return hm('MINIMUM',hm('MAXIMUM',v,0.0,label+' minimum'),1.0,label+' maximum')
+                # Compact equivalent of the previous threshold smoothstep graph.
+                # Clamp once per shared parameter, not once per layer transition.
+                def bounded(v, low, high, label):
+                    nonlocal h_index
+                    m=n.new('ShaderNodeClamp'); m.label=label; m.parent=frame
+                    m.location=((h_index//6)*210,-(h_index%6)*190); h_index+=1
+                    for j,val in enumerate((v,low,high)):
+                        if isinstance(val,(int,float)): m.inputs[j].default_value=val
+                        else: link(val,m.inputs[j])
+                    return m.outputs[0]
+                def fused(a,b,c,label,clamp=False):
+                    nonlocal h_index
+                    m=n.new('ShaderNodeMath'); m.operation='MULTIPLY_ADD'; m.use_clamp=clamp
+                    m.label=label; m.parent=frame
+                    m.location=((h_index//6)*210,-(h_index%6)*190); h_index+=1
+                    for j,v in enumerate((a,b,c)):
+                        if isinstance(v,(int,float)): m.inputs[j].default_value=v
+                        else: link(v,m.inputs[j])
+                    return m.outputs[0]
+                def scalar_mix(f,a,b,label):
+                    nonlocal h_index
+                    m=n.new('ShaderNodeMix'); m.data_type='FLOAT'; m.clamp_factor=True
+                    m.label=label; m.parent=frame
+                    m.location=((h_index//6)*210,-(h_index%6)*190); h_index+=1
+                    for j,v in ((0,f),(2,a),(3,b)):
+                        if isinstance(v,(int,float)): m.inputs[j].default_value=v
+                        else: link(v,m.inputs[j])
+                    return m.outputs[0]
+                w=bounded(width.outputs[0],0.001,1.0,'Safe transition width')
+                span=hm('SUBTRACT',1.0,w,'Threshold range')
+                exponent=hm('MAXIMUM',response.outputs[0],0.01,'Safe paint response')
+                influence=strength.outputs[0]
+                amount=bounded(influence,0.0,1.0,'Height blend amount')
                 def height_factor(p,ha,hb,label):
-                    # Threshold smoothstep: shift the transition according to the sampled height.
-                    # Keep thresholds inside the paint interval, so pure paint is always exact.
-                    if self.height_method=='BASE':
-                        h=ha
-                    elif self.height_method=='OVERLAY':
-                        h=hm('SUBTRACT',1.0,hb,label+' overlay threshold')
-                    else:
-                        h=hm('ADD',0.5,hm('SUBTRACT',ha,hb,label+' height difference'),label+' relative threshold')
+                    nonlocal h_index
+                    if self.height_method=='BASE': h=ha
+                    elif self.height_method=='OVERLAY': h=hm('SUBTRACT',1.0,hb,label+' overlay threshold')
+                    else: h=hm('ADD',0.5,hm('SUBTRACT',ha,hb,label+' height difference'),label+' relative threshold')
                     if self.height_invert: h=hm('SUBTRACT',1.0,h,label+' inverted height')
-                    h=clamp(h,label+' height')
-                    influence=strength.outputs[0]
-                    offset=hm('MULTIPLY',hm('SUBTRACT',h,0.5,label+' centered height'),influence,label+' height bias')
-                    center=clamp(hm('ADD',0.5,offset,label+' threshold'),label+' threshold clamp')
-                    w=hm('MAXIMUM',0.001,hm('MINIMUM',1.0,width.outputs[0],label+' max width'),label+' safe width')
-                    # Map threshold into [width/2, 1-width/2].
-                    lo=hm('MULTIPLY',center,hm('SUBTRACT',1.0,w,label+' threshold range'),label+' lower edge')
-                    paint=hm('POWER',clamp(p,label+' paint'),hm('MAXIMUM',response.outputs[0],0.01,label+' safe response'),label+' paint response')
-                    t=clamp(hm('DIVIDE',hm('SUBTRACT',paint,lo,label+' paint minus edge'),w,label+' ramp'),label+' ramp clamp')
-                    smooth=hm('MULTIPLY',hm('MULTIPLY',t,t,label+' squared'),hm('SUBTRACT',3.0,hm('MULTIPLY',2.0,t,label+' double'),label+' cubic'),label+' smoothstep')
-                    # Zero influence returns the original vertex blend, exactly.
-                    amount=clamp(influence,label+' enable amount')
-                    return hm('ADD',p,hm('MULTIPLY',hm('SUBTRACT',smooth,p,label+' correction'),amount,label+' weighted correction'),label+' final factor')
-                f12=height_factor(factors[0],heights[0],heights[1],'Layer 1/2')
-                factors_new=[f12]
-                if count==3:
-                    h12=hm('ADD',hm('MULTIPLY',heights[0],hm('SUBTRACT',1.0,f12,'Inverse 1/2 blend'),'Layer 1 height'),hm('MULTIPLY',heights[1],f12,'Layer 2 height'),'Combined height 1/2')
-                    factors_new.append(height_factor(factors[1],h12,heights[2],'Layer 12/3'))
+                    h=bounded(h,0.0,1.0,label+' height')
+                    center=fused(hm('SUBTRACT',h,0.5,label+' centered height'),influence,0.5,label+' threshold',True)
+                    lo=hm('MULTIPLY',center,span,label+' lower edge')
+                    hi=hm('ADD',lo,w,label+' upper edge')
+                    paint=hm('POWER',bounded(p,0.0,1.0,label+' paint'),exponent,label+' paint response')
+                    m=n.new('ShaderNodeMapRange'); m.data_type='FLOAT'; m.interpolation_type='SMOOTHSTEP'; m.clamp=True
+                    m.label=label+' smooth height transition'; m.parent=frame
+                    m.location=((h_index//6)*210,-(h_index%6)*190); h_index+=1
+                    for j,v in enumerate((paint,lo,hi)):
+                        link(v,m.inputs[j])
+                    m.inputs[3].default_value=0.0; m.inputs[4].default_value=1.0
+                    return scalar_mix(amount,p,m.outputs[0],label+' final factor')
+                # Accumulate from the base layer, sharing factors across every map.
+                factors_new=[]
+                combined=heights[order[0]-1]
+                for j,p in enumerate(factors):
+                    next_height=heights[order[j+1]-1]
+                    f=height_factor(p,combined,next_height,f'Layer transition {j+1}')
+                    factors_new.append(f)
+                    if j+1<len(factors) and self.height_method!='OVERLAY':
+                        combined=scalar_mix(f,combined,next_height,f'Combined height {j+1}')
                 factors=factors_new
                 frame.location=(-1000,2200)
+            # Load packed maps once per layer, sharing their separated channels.
+            packed = {}
+            for i in range(1,count+1):
+                path=getattr(self,f'path_{i}_6').strip()
+                image=bpy.data.images.load(bpy.path.abspath(path),check_existing=True) if path else bpy.data.images.get(getattr(self,f'image_{i}_6'))
+                if image is None: continue
+                if image.colorspace_settings.name!='Non-Color':
+                    image=image.copy(); image.colorspace_settings.name='Non-Color'
+                tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - ORM Packed'; tex.image=image
+                tex.location=(-1900+(i-1)*300,-2300)
+                link(uv.outputs['UV'],tex.inputs['Vector'])
+                sep=n.new('ShaderNodeSeparateColor'); sep.mode='RGB'; sep.label=f'Layer {i} - ORM Channels'
+                sep.location=(tex.location.x,-2600); link(tex.outputs['Color'],sep.inputs[0])
+                packed[i]=sep
+            def invert_value(value,i,k,ch,x,y):
+                if not getattr(self,f'invert_{i}_{k}'): return value
+                inv=n.new('ShaderNodeMath'); inv.operation='SUBTRACT'; inv.inputs[0].default_value=1.0
+                inv.label=f'Layer {i} - Invert {ch}'; inv.location=(x,y)
+                link(value,inv.inputs[1]); return inv.outputs[0]
+            def layer_color_factor(i):
+                tint=getattr(self,f'tint_{i}'); brightness=getattr(self,f'brightness_{i}')
+                return tuple(v*brightness for v in tint)+(1.0,)
+            def tint_layer(value,i):
+                factor=layer_color_factor(i)
+                if all(abs(v-1.0)<1e-6 for v in factor[:3]): return value
+                mix=n.new('ShaderNodeMixRGB'); mix.blend_type='MULTIPLY'
+                mix.label=f'Layer {i} - Base Color Tint'; mix['cme_vertex_tint_layer']=i
+                mix.location=(-1400+(i-1)*300, -420)
+                mix.inputs[0].default_value=1.0; mix.inputs[2].default_value=factor
+                link(value,mix.inputs[1]); return mix.outputs[0]
+            def scalar_intensity(value,i,k,ch,x,y):
+                if k not in (2,3): return value
+                strength=getattr(self,f'intensity_{i}_{k}'); offset=getattr(self,f'offset_{i}_{k}')
+                if abs(strength-1.0)<1e-6 and abs(offset)<1e-6: return value
+                node=n.new('ShaderNodeMath'); node.operation='MULTIPLY_ADD'; node.use_clamp=True
+                node.label=f'Layer {i} - {ch} Adjustment'; node.location=(x,y)
+                node.inputs[1].default_value=strength; node.inputs[2].default_value=offset
+                link(value,node.inputs[0]); return node.outputs[0]
             for k,ch in enumerate(_BLEND_CHANNELS[:5]):
+                has_tint=k==0 and any(any(abs(v-1.0)>1e-6 for v in layer_color_factor(i)[:3]) for i in range(1,count+1))
+                has_intensity=k in (2,3) and any(abs(getattr(self,f'intensity_{i}_{k}')-1.0)>1e-6 or abs(getattr(self,f'offset_{i}_{k}'))>1e-6 for i in range(1,count+1))
+                if k!=0 and not has_tint and not has_intensity and not (k in (2,3) and packed) and not any(getattr(self,f'path_{i}_{k}').strip() or bpy.data.images.get(getattr(self,f'image_{i}_{k}')) for i in range(1,count+1)):
+                    if k==0: shader.inputs[ch].default_value=(.8,.8,.8,1)
+                    elif k!=1: shader.inputs[ch].default_value={2:.5,3:0.0,4:1.0}[k]
+                    continue
                 values=[]
                 for i in range(1,count+1):
                     path=getattr(self,f'path_{i}_{k}').strip()
                     image=bpy.data.images.load(bpy.path.abspath(path),check_existing=True) if path else bpy.data.images.get(getattr(self,f'image_{i}_{k}'))
+                    if image is None and k in (2,3) and i in packed:
+                        if k==3 and not getattr(self,f'orm_metal_{i}'):
+                            values.append(0.0)
+                            continue
+                        value=packed[i].outputs['Green' if k==2 else 'Blue']
+                        value=invert_value(value,i,k,ch,packed[i].location.x+210,packed[i].location.y-180*k)
+                        values.append(scalar_intensity(value,i,k,ch,packed[i].location.x+420,packed[i].location.y-180*k))
+                        continue
                     tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - {ch}'; tex.location=(-1400+(i-1)*300,-k*330-100)
                     if image:
                         cs='sRGB' if k==0 else 'Non-Color'
                         if image.colorspace_settings.name!=cs:
                             image=image.copy(); image.colorspace_settings.name=cs
-                        tex.image=image; link(uv.outputs['UV'],tex.inputs['Vector']); values.append(tex.outputs['Color'])
+                        tex.image=image; link(uv.outputs['UV'],tex.inputs['Vector'])
+                        value=tex.outputs['Color']
+                        if k>=2 and getattr(self,f'invert_{i}_{k}'):
+                            inv=n.new('ShaderNodeMath'); inv.operation='SUBTRACT'; inv.inputs[0].default_value=1.0
+                            inv.label=f'Layer {i} - Invert {ch}'; inv.location=(tex.location.x+210,tex.location.y-160)
+                            link(value,inv.inputs[1]); value=inv.outputs[0]
+                        if k == 1:
+                            strength = getattr(self, f'intensity_{i}_{k}')
+                            if abs(strength - 1.0) > 1e-6:
+                                # Scale tangent-space normal deviation around the flat encoded normal.
+                                # MixRGB permits extrapolation only with an unclamped factor, so use vector math.
+                                if strength == 0.0:
+                                    flat = n.new('ShaderNodeRGB'); flat.label = f'Layer {i} - Flat Normal'
+                                    flat.outputs[0].default_value = (.5,.5,1.0,1.0)
+                                    flat.location = (tex.location.x+210, tex.location.y-160)
+                                    value = flat.outputs[0]
+                                else:
+                                    delta = n.new('ShaderNodeVectorMath'); delta.operation = 'SUBTRACT'
+                                    delta.label = f'Layer {i} - Normal Deviation'; delta.inputs[1].default_value = (.5,.5,1.0)
+                                    delta.location = (tex.location.x+210,tex.location.y-160); link(value,delta.inputs[0])
+                                    scale = n.new('ShaderNodeVectorMath'); scale.operation = 'SCALE'
+                                    scale.label = f'Layer {i} - Normal Intensity'; scale.inputs['Scale'].default_value = strength
+                                    scale.location = (tex.location.x+400,tex.location.y-160); link(delta.outputs['Vector'],scale.inputs[0])
+                                    offset = n.new('ShaderNodeVectorMath'); offset.operation = 'ADD'
+                                    offset.inputs[1].default_value = (.5,.5,1.0); offset.label = f'Layer {i} - Encode Normal'
+                                    offset.location = (tex.location.x+590,tex.location.y-160); link(scale.outputs['Vector'],offset.inputs[0])
+                                    value = offset.outputs['Vector']
+                        values.append(tint_layer(value,i) if k==0 else scalar_intensity(value,i,k,ch,tex.location.x+420,tex.location.y-160))
                     else:
                         n.remove(tex)
                         fallback=n.new('ShaderNodeRGB'); fallback.label=f'Layer {i} - {ch} (default)'; fallback.location=(-1400+(i-1)*300,-k*330-100)
                         fallback.outputs[0].default_value=((.8,.8,.8,1),(.5,.5,1,1),(.5,.5,.5,1),(0,0,0,1),(1,1,1,1))[k]
+                        if k==0:
+                            factor=layer_color_factor(i)
+                            fallback.outputs[0].default_value=tuple(.8*v for v in factor[:3])+(1.0,)
+                        if k in (2,3):
+                            v=min(1.0,max(0.0,({2:.5,3:0.0}[k])*getattr(self,f'intensity_{i}_{k}')+getattr(self,f'offset_{i}_{k}')))
+                            fallback.outputs[0].default_value=(v,v,v,1.0)
                         values.append(fallback.outputs[0])
                 # Reuse the same height-adjusted factors for every PBR channel.
+                values=[values[i-1] for i in order]
                 value=values[0]
                 for j,fac in enumerate(factors):
-                    mix=n.new('ShaderNodeMixRGB'); mix.blend_type='MIX'; mix.label=f'{ch} Blend {j+1}'; mix.location=(100+j*270,-k*330+400); link(fac,mix.inputs[0])
-                    link(value,mix.inputs[1]); link(values[j+1],mix.inputs[2]); value=mix.outputs[0]
+                    if k in (2,3,4):
+                        mix=n.new('ShaderNodeMix'); mix.data_type='FLOAT'; mix.clamp_factor=True
+                        mix.label=f'{ch} Blend {j+1}'; mix.location=(100+j*270,-k*330+400)
+                        link(fac,mix.inputs[0])
+                        for idx,v in ((2,value),(3,values[j+1])):
+                            if isinstance(v,(float,int)): mix.inputs[idx].default_value=v
+                            else: link(v,mix.inputs[idx])
+                        value=mix.outputs[0]
+                    else:
+                        mix=n.new('ShaderNodeMixRGB'); mix.blend_type='MIX'; mix.label=f'{ch} Blend {j+1}'; mix.location=(100+j*270,-k*330+400); link(fac,mix.inputs[0])
+                        link(value,mix.inputs[1]); link(values[j+1],mix.inputs[2]); value=mix.outputs[0]
                 if k==1:
                     normal=n.new('ShaderNodeNormalMap'); normal.location=(800,-k*330+400); link(value,normal.inputs['Color']); value=normal.outputs['Normal']
                 link(value,shader.inputs[ch])
+            ao_sources={}
+            for i in range(1,count+1):
+                path=getattr(self,f'path_{i}_7').strip()
+                image=bpy.data.images.load(bpy.path.abspath(path),check_existing=True) if path else bpy.data.images.get(getattr(self,f'image_{i}_7'))
+                if image is not None:
+                    if image.colorspace_settings.name!='Non-Color':
+                        image=image.copy(); image.colorspace_settings.name='Non-Color'
+                    tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - Ambient Occlusion'; tex.image=image
+                    tex.location=(-1900+(i-1)*300,-3100)
+                    link(uv.outputs['UV'],tex.inputs['Vector']); ao_sources[i]=tex.outputs['Color']
+                elif i in packed: ao_sources[i]=packed[i].outputs['Red']
+            if ao_sources:
+                # AO is blended using the same final weights as the other maps.
+                # Principled has no AO input: multiply the blended base color.
+                ao_values=[]
+                for i in range(1,count+1):
+                    if i not in ao_sources:
+                        ao_values.append(1.0); continue
+                    strength=getattr(self,f'ao_strength_{i}')
+                    value=ao_sources[i]
+                    if abs(strength-1.0)>1e-6:
+                        adjust=n.new('ShaderNodeMath'); adjust.operation='MULTIPLY_ADD'; adjust.use_clamp=True
+                        adjust.label=f'Layer {i} - AO Adjustment'; adjust.location=(-550+(i-1)*200,-2900)
+                        link(value,adjust.inputs[0]); adjust.inputs[1].default_value=strength; adjust.inputs[2].default_value=1.0-strength
+                        value=adjust.outputs[0]
+                    ao_values.append(value)
+                ao_values=[ao_values[i-1] for i in order]
+                value=ao_values[0]
+                for j,fac in enumerate(factors):
+                    mix=n.new('ShaderNodeMix'); mix.data_type='FLOAT'; mix.clamp_factor=True
+                    mix.label=f'ORM AO Blend {j+1}'; mix.location=(100+j*270,-2700)
+                    link(fac,mix.inputs[0])
+                    for idx,v in ((2,value),(3,ao_values[j+1])):
+                        if isinstance(v,(float,int)): mix.inputs[idx].default_value=v
+                        else: link(v,mix.inputs[idx])
+                    value=mix.outputs[0]
+                base=shader.inputs['Base Color']
+                mix=n.new('ShaderNodeMixRGB'); mix.blend_type='MULTIPLY'; mix.label='Vertex Blend | ORM Ambient Occlusion'
+                mix.location=(880,-2450); mix.inputs[0].default_value=1.0
+                if base.is_linked: link(base.links[0].from_socket,mix.inputs[1])
+                else: mix.inputs[1].default_value=base.default_value[:]
+                link(value,mix.inputs[2]); link(mix.outputs[0],base)
+            # Blend signed height offsets using the same final vertex weights.
+            if any(getattr(self,f'path_{i}_8').strip() or bpy.data.images.get(getattr(self,f'image_{i}_8')) for i in order):
+                values=[]
+                for i in order:
+                    path=getattr(self,f'path_{i}_8').strip()
+                    image=bpy.data.images.load(bpy.path.abspath(path),check_existing=True) if path else bpy.data.images.get(getattr(self,f'image_{i}_8'))
+                    if image is None:
+                        values.append(0.0); continue
+                    if image.colorspace_settings.name!='Non-Color':
+                        image=image.copy(); image.colorspace_settings.name='Non-Color'
+                    tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - Displacement'; tex.image=image
+                    tex.location=(-1900+(i-1)*300,-3500)
+                    link(uv.outputs['UV'],tex.inputs['Vector'])
+                    raw=tex.outputs['Color']
+                    if getattr(self,f'disp_invert_{i}'):
+                        raw=math('SUBTRACT',1.0,raw,-3800,-1100+(i-1)*200)
+                    strength=n.new('ShaderNodeValue'); strength.label=f'Layer {i} - Displacement Strength'; strength.outputs[0].default_value=getattr(self,f'disp_strength_{i}'); strength.location=(-850+(i-1)*200,-4050)
+                    mid=n.new('ShaderNodeValue'); mid.label=f'Layer {i} - Displacement Midlevel'; mid.outputs[0].default_value=getattr(self,f'disp_mid_{i}'); mid.location=(-850+(i-1)*200,-4250)
+                    offset=math('SUBTRACT',raw,mid.outputs[0],-3850,-600+(i-1)*200)
+                    values.append(math('MULTIPLY',offset,strength.outputs[0],-4050,-600+(i-1)*200))
+                value=values[0]
+                for j,fac in enumerate(factors):
+                    mix=n.new('ShaderNodeMix'); mix.data_type='FLOAT'; mix.clamp_factor=True
+                    mix.label=f'Displacement Blend {j+1}'; mix.location=(200+j*270,-3850)
+                    link(fac,mix.inputs[0])
+                    for idx,v in ((2,value),(3,values[j+1])):
+                        if isinstance(v,(float,int)): mix.inputs[idx].default_value=v
+                        else: link(v,mix.inputs[idx])
+                    value=mix.outputs[0]
+                scale=n.new('ShaderNodeValue'); scale.label='Vertex Displacement Scale'; scale.outputs[0].default_value=self.displacement_scale; scale.location=(850,-4200)
+                disp=n.new('ShaderNodeDisplacement'); disp.label='Vertex Blend | Displacement'; disp.location=(1150,-3850)
+                disp.inputs['Midlevel'].default_value=0.0
+                link(value,disp.inputs['Height']); link(scale.outputs[0],disp.inputs['Scale']); link(disp.outputs['Displacement'],output.inputs['Displacement'])
             if self.height_lerp and self.height_debug:
                 debug=n.new('ShaderNodeEmission'); debug.label='Height Blend Mask Preview'; debug.location=(1150,750)
-                if count==3:
+                if count==4:
+                    # White represents base; overlay pure RGB using the final blend factors.
+                    color=(1.0,1.0,1.0,1.0)
+                    for j,fac in enumerate(factors):
+                        mix=n.new('ShaderNodeMixRGB'); mix.blend_type='MIX'; mix.label='Debug layer '+str(j+1)
+                        link(fac,mix.inputs[0])
+                        if j==0: mix.inputs[1].default_value=color
+                        else: link(color,mix.inputs[1])
+                        mix.inputs[2].default_value=((1,0,0,1),(0,1,0,1),(0,0,1,1))[j]
+                        color=mix.outputs[0]
+                    link(color,debug.inputs['Color'])
+                elif count==3:
                     f,g=factors
                     remaining=math('SUBTRACT',1.0,g,800,550)
                     red=math('MULTIPLY',math('SUBTRACT',1.0,f,1000,350),remaining,1000,750)
@@ -2211,7 +2706,7 @@ class CME_OT_vertex_blend(Operator):
                 a=colors.get(attr)
                 if not a:
                     a=colors.new(name=attr,type='FLOAT_COLOR',domain='CORNER')
-                    for v in a.data: v.color=(1,0,0,0)
+                    for v in a.data: v.color=(1,1,1,1) if self.blend_mode=='RGBW' else (1,0,0,0)
                 colors.active_color_index = list(colors).index(a)
                 if len(ob.material_slots): ob.material_slots[ob.active_material_index].material=mat
                 else: ob.data.materials.append(mat)
@@ -2220,6 +2715,20 @@ class CME_OT_vertex_blend(Operator):
             for old in old_nodes: n.remove(old)
             committed=True
             mat['cme_vertex_blend_mode']=self.blend_mode; mat['cme_vertex_blend_attribute']=attr; mat['cme_vertex_height_lerp']=self.height_lerp
+            mat['cme_vertex_displacement_scale']=self.displacement_scale
+            for i in range(1,5):
+                mat[f'cme_vertex_disp_strength_{i}']=getattr(self,f'disp_strength_{i}')
+                mat[f'cme_vertex_disp_mid_{i}']=getattr(self,f'disp_mid_{i}')
+                mat[f'cme_vertex_disp_invert_{i}']=getattr(self,f'disp_invert_{i}')
+                mat[f'cme_vertex_tint_{i}']=list(getattr(self,f'tint_{i}'))
+                mat[f'cme_vertex_brightness_{i}']=getattr(self,f'brightness_{i}')
+                mat[f'cme_vertex_orm_metal_{i}']=getattr(self,f'orm_metal_{i}')
+                mat[f'cme_vertex_ao_strength_{i}']=getattr(self,f'ao_strength_{i}')
+                for k in (2,3): mat[f'cme_vertex_offset_{i}_{k}']=getattr(self,f'offset_{i}_{k}')
+                for k in (1,2,3):
+                    mat[f'cme_vertex_intensity_{i}_{k}']=getattr(self,f'intensity_{i}_{k}')
+                for k in range(2,6):
+                    mat[f'cme_vertex_invert_{i}_{k}']=getattr(self,f'invert_{i}_{k}')
             mat['cme_vertex_height_response']=self.height_response
             mat['cme_vertex_height_method']=self.height_method; mat['cme_vertex_height_invert']=self.height_invert; mat['cme_vertex_height_debug']=self.height_debug
             mat.name=self.material_name.strip() or mat.name
@@ -2234,16 +2743,106 @@ class CME_OT_vertex_blend(Operator):
             self.report({'ERROR'},str(exc)); return {'CANCELLED'}
         return {'FINISHED'}
 
-for _i in range(1,4):
+for _i in range(1,5):
+    CME_OT_vertex_blend.__annotations__[f'disp_strength_{_i}']=bpy.props.FloatProperty(name='Strength',min=0.0,max=4.0,default=1.0,update=_vertex_live_update)
+    CME_OT_vertex_blend.__annotations__[f'disp_mid_{_i}']=bpy.props.FloatProperty(name='Midlevel',min=0.0,max=1.0,default=0.5,update=_vertex_live_update)
+    CME_OT_vertex_blend.__annotations__[f'disp_invert_{_i}']=bpy.props.BoolProperty(name='Invert',default=False)
+    CME_OT_vertex_blend.__annotations__[f'tint_{_i}']=bpy.props.FloatVectorProperty(name='Tint',description='Multiply this layer base color by a tint; white preserves the original',subtype='COLOR',size=3,min=0.0,max=1.0,default=(1.0,1.0,1.0),update=_vertex_live_update)
+    CME_OT_vertex_blend.__annotations__[f'brightness_{_i}']=bpy.props.FloatProperty(name='Brightness',description='Darken this layer before vertex blending; 1 preserves original brightness',min=0.0,max=1.0,default=1.0,subtype='FACTOR',update=_vertex_live_update)
+    CME_OT_vertex_blend.__annotations__[f'ao_strength_{_i}']=bpy.props.FloatProperty(name='AO Strength',description='0 disables occlusion; 1 preserves the map; higher values deepen occlusion',min=0.0,max=2.0,default=1.0,update=_vertex_live_update)
+    CME_OT_vertex_blend.__annotations__[f'orm_metal_{_i}']=bpy.props.BoolProperty(name='Use ORM Metallic',description='Use the blue packed channel; off gives zero metallic unless a separate metallic map overrides it',default=True,update=_vertex_live_update)
+    for _k in (2,3):
+        CME_OT_vertex_blend.__annotations__[f'offset_{_i}_{_k}']=bpy.props.FloatProperty(name='Offset',description='Add to the texture after multiplying, before clamping and blending',min=-1.0,max=1.0,default=0.0,update=_vertex_live_update)
+    for _k in (1,2,3):
+        CME_OT_vertex_blend.__annotations__[f'intensity_{_i}_{_k}']=bpy.props.FloatProperty(name='Intensity',description=('Scale tangent-space normal deviation before blending; 0 is flat, 1 preserves original' if _k==1 else 'Multiply this layer channel after inversion and before blending; 1 preserves original'),min=0.0,max=4.0,default=1.0,update=_vertex_live_update)
     for _k in range(len(_BLEND_CHANNELS)):
         CME_OT_vertex_blend.__annotations__[f'image_{_i}_{_k}']=bpy.props.StringProperty(name=_BLEND_CHANNELS[_k])
         CME_OT_vertex_blend.__annotations__[f'path_{_i}_{_k}']=bpy.props.StringProperty(name='Open Image',subtype='FILE_PATH')
+        if 2<=_k<=5:
+            CME_OT_vertex_blend.__annotations__[f'invert_{_i}_{_k}']=bpy.props.BoolProperty(name='Invert',description='Invert this layer texture (1 minus value); missing maps retain their neutral defaults',default=False)
+
+
+class CME_OT_bake_vertex_displacement(Operator):
+    bl_idname = 'cme.bake_vertex_displacement'
+    bl_label = 'Copy Vertex Displacement to Geometry'
+    bl_description = 'Create a separate mesh with the current vertex-blended shader displacement applied to its vertices'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    use_modifiers: bpy.props.BoolProperty(name='Use Evaluated Mesh', default=True, description='Include the current viewport modifiers in the copy')
+    @classmethod
+    def poll(cls, context):
+        return bool(context.object and context.object.type == 'MESH' and context.object.mode == 'OBJECT')
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=420)
+    def draw(self, context):
+        self.layout.prop(self, 'use_modifiers')
+        self.layout.label(text='Uses current mesh density; subdivide first for fine detail.')
+        self.layout.label(text='UV seam samples are averaged to keep the mesh connected.')
+        self.layout.label(text='Original object and materials are unchanged.')
+    def execute(self, context):
+        from .bake_displacement import displacement_values
+        import numpy as np
+        source=context.object; mesh=None; obj=None; copies=[]
+        try:
+            if self.use_modifiers:
+                dg=context.evaluated_depsgraph_get()
+                mesh=bpy.data.meshes.new_from_object(source.evaluated_get(dg),preserve_all_data_layers=True,depsgraph=dg)
+            else: mesh=source.data.copy()
+            if not mesh.vertices or not mesh.loops: raise ValueError('Mesh is empty')
+            uv_layer=next((x for x in mesh.uv_layers if x.active_render),mesh.uv_layers.active)
+            if uv_layer is None: raise ValueError('Mesh needs a UV map')
+            nv,nl=len(mesh.vertices),len(mesh.loops)
+            if nl>8000000: raise ValueError('Mesh exceeds the 8 million corner conversion limit')
+            uv=np.empty(nl*2,dtype=np.float32); uv_layer.data.foreach_get('uv',uv); uv=uv.reshape(-1,2)
+            vi=np.empty(nl,dtype=np.int32); mesh.loops.foreach_get('vertex_index',vi)
+            pi=np.empty(len(mesh.polygons),dtype=np.int32); mesh.polygons.foreach_get('material_index',pi)
+            totals=np.empty(len(mesh.polygons),dtype=np.int32); mesh.polygons.foreach_get('loop_total',totals)
+            slots=np.repeat(pi,totals)
+            sums=np.zeros(nv,dtype=np.float64); counts=np.bincount(vi,minlength=nv); changed=[]; images={}
+            for i,mat in enumerate(mesh.materials):
+                if not mat or not mat.get('cme_vertex_blend_mode') or not mat.node_tree: continue
+                corners=np.flatnonzero(slots==i)
+                if not len(corners): continue
+                # Limit intermediate arrays while sharing the image buffers.
+                used=False
+                for start in range(0,len(corners),100000):
+                    c=corners[start:start+100000]
+                    result=displacement_values(mesh,mat,c,vi[c],uv[c],images)
+                    if result is None: break
+                    np.add.at(sums,vi[c],result); used=True
+                if used: changed.append(i)
+            if not changed: raise ValueError('No generated vertex-blend displacement found on this mesh')
+            offsets=np.divide(sums,counts,out=np.zeros_like(sums),where=counts>0)
+            coords=np.empty(nv*3,dtype=np.float32); normals=np.empty_like(coords)
+            mesh.vertices.foreach_get('co',coords); mesh.vertices.foreach_get('normal',normals)
+            coords=coords.reshape(-1,3)+normals.reshape(-1,3)*offsets[:,None]
+            mesh.vertices.foreach_set('co',coords.astype(np.float32).ravel()); mesh.update()
+            for i in changed:
+                mat=mesh.materials[i].copy(); copies.append(mat); mat.name=mat.name+' | Baked Geometry'
+                for node in mat.node_tree.nodes:
+                    if node.type=='OUTPUT_MATERIAL':
+                        for link in list(node.inputs['Displacement'].links): mat.node_tree.links.remove(link)
+                mesh.materials[i]=mat
+            obj=bpy.data.objects.new(source.name+' | Displaced',mesh)
+            collection=source.users_collection[0] if source.users_collection else context.collection
+            collection.objects.link(obj); obj.matrix_world=source.matrix_world.copy()
+            for ob in list(context.selected_objects): ob.select_set(False)
+            obj.select_set(True); context.view_layer.objects.active=obj
+            self.report({'INFO'},f'Created displaced copy ({nv:,} vertices)'); return {'FINISHED'}
+        except Exception as exc:
+            if obj: bpy.data.objects.remove(obj,do_unlink=True)
+            if mesh and not mesh.users: bpy.data.meshes.remove(mesh)
+            for mat in copies:
+                if not mat.users: bpy.data.materials.remove(mat)
+            self.report({'ERROR'},str(exc)); return {'CANCELLED'}
 
 
 def draw_shader_inputs(layout, mat):
     scene = bpy.context.scene
     layout.enabled = bool(mat.is_editable)
     layout.operator('cme.vertex_blend',text='Edit Vertex Paint Blend' if material(bpy.context.scene) and material(bpy.context.scene).get('cme_vertex_blend_mode') else 'New Vertex Paint Blend')
+    if mat.get('cme_vertex_blend_mode'):
+        layout.operator('cme.bake_vertex_displacement', icon='MESH_DATA')
     layout.prop(scene, 'cme_shader_mode', expand=True)
     if principled(mat):
         draw_orm(layout,mat)
@@ -2430,6 +3029,8 @@ def _draw_surface_settings(layout, mat):
         if not _draw_available_prop(box, getattr(mat, 'cycles', None), ('displacement_method',), 'Displacement'):
             box.label(text='Displacement mode unavailable', icon='INFO')
     _draw_available_prop(box, mat, ('max_vertex_displacement',), 'Max Distance')
+    if mat.get('cme_vertex_blend_mode'):
+        box.operator('cme.bake_vertex_displacement', icon='MESH_DATA')
     if not _draw_available_prop(box, mat, ('use_transparent_shadow', 'use_transparent_shadows'), 'Transparent Shadows'):
         _draw_available_prop(box, getattr(mat, 'cycles', None), ('use_transparent_shadow',), 'Transparent Shadows')
     _draw_available_prop(box, mat, ('surface_render_method',), 'Render Method')
@@ -2940,6 +3541,7 @@ def draw_editor(layout, context):
     action(layout,'HIDE_ALL_GRID','Hide All from Grid','HIDE_ON')
     if len(scene.cme_hidden_grid): action(layout,'RESTORE_GRID','Restore Hidden Materials','HIDE_OFF')
     action(layout,'FAVORITE','Toggle Favorite','SOLO_ON')
+    layout.prop(scene, 'cme_text_tiles')
     layout.prop(scene,'cme_preview_size',text='Preview Size')
     layout.prop(scene,'cme_delayed_preview',text='Delayed Preview')
     layout.prop(scene,'cme_rows',text='Rows per Page')
@@ -2978,7 +3580,7 @@ def draw_editor(layout, context):
             tile = cell.box()
             preview_row = tile.row()
             preview_row.alignment = 'CENTER'
-            draw_thumbnail(preview_row, m, preview_scale)
+            if not scene.cme_text_tiles: draw_thumbnail(preview_row, m, preview_scale)
             op = cell.operator('cme.action', text=m.name, depress=(m in selection or m == active))
             op.action = 'SELECT'; op.material_name = m.name
     row = layout.row(align=True)
@@ -3010,7 +3612,7 @@ def draw_editor(layout, context):
     delete_row = layout.row()
     delete_row.alert = True
     delete_row.operator('cme.delete_material', text=f'Delete Selected Materials ({len(delete_targets(scene))})', icon='TRASH')
-    if not overlay_open: draw_thumbnail(layout, mat, min(10, scene.cme_preview_size + 2))
+    if not overlay_open and not scene.cme_text_tiles: draw_thumbnail(layout, mat, min(10, scene.cme_preview_size + 2))
     layout.prop(mat, 'name', text='Name')
     layout.prop(mat, 'use_fake_user', text='Keep Material')
     layout.prop(mat, 'diffuse_color', text='Viewport Color')
@@ -3327,8 +3929,19 @@ class _GridRuntime:
         self.drag_origin = None
         self.resize_origin = None
         saved_size = tuple(self.scene.cme_grid_size)
-        self.manual_size = saved_size if not self.detached and all(v > 0 for v in saved_size) else None
-        self.minimized = False if self.detached else self.scene.cme_grid_minimized
+        has_saved_size = all(v > 0 for v in saved_size)
+        if self.detached:
+            self.manual_size = None
+        elif has_saved_size:
+            self.manual_size = saved_size
+        else:
+            # Start with a readable, expanded layout even in an empty scene.
+            # Leave a viewport margin where possible, and never exceed it.
+            rw, rh = self.region.width, self.region.height
+            self.manual_size = (min(850, max(1, rw - 24)),
+                                min(940, max(1, rh - 24)))
+            self.scene.cme_grid_size = self.manual_size
+        self.minimized = bool(self.scene.cme_grid_minimized) if has_saved_size and not self.detached else False
         self.pick_bounds = None
         self.preview_size_bounds = {}
         self.position = tuple(self.scene.cme_grid_position)
@@ -3528,7 +4141,7 @@ class _GridRuntime:
                 sent = 0
                 active_mat = material(self.scene)
                 active_ptr = active_mat.as_pointer() if active_mat else 0
-                queue = sorted(set(self.preview_queue), key=lambda item: (item not in self.dirty_previews, item[1] != active_ptr, item[0] != self.hover_name, item[0]))
+                queue = sorted(set() if self.scene.cme_text_tiles else set(self.preview_queue), key=lambda item: (item not in self.dirty_previews, item[1] != active_ptr, item[0] != self.hover_name, item[0]))
                 dirty_waiting = any(now < item[2] for item in self.dirty_previews.values())
                 for name, pointer in queue:
                     if sent >= 1 or now-self.last_preview_request < 1.5: break
@@ -3904,7 +4517,23 @@ class _GridRuntime:
                 for delta, bounds in getattr(self, 'preview_size_bounds', {}).items():
                     if bounds[0] <= x < bounds[2] and bounds[1] <= y <= bounds[3]:
                         if event.value == 'PRESS':
-                            if delta == 'LAYOUT':
+                            if delta == 'SHADER':
+                                ob = context.view_layer.objects.active
+                                mat = material(self.scene) or (ob.active_material if ob else None)
+                                try:
+                                    _open_shader_window(context, mat)
+                                except (RuntimeError, ReferenceError, AttributeError, TypeError, ValueError) as exc:
+                                    print('Compact Material Editor: Shader window:', exc)
+                                return {'RUNNING_MODAL'}
+                            elif delta == 'UV':
+                                bpy.ops.cme.open_uv_window('EXEC_DEFAULT')
+                                return {'RUNNING_MODAL'}
+                            elif delta == 'TEXT_TILES':
+                                self.scene.cme_text_tiles = not self.scene.cme_text_tiles
+                                self.scene.cme_page = 0
+                                self.preview_queue.clear()
+                                self.hover_visible = False
+                            elif delta == 'LAYOUT':
                                 bpy.ops.cme.grid_layout('INVOKE_DEFAULT')
                             elif delta == 'DELAY':
                                 self.scene.cme_delayed_preview = not self.scene.cme_delayed_preview
@@ -4022,13 +4651,20 @@ class _GridRuntime:
             cols = max(1, min(self.scene.cme_columns, grid_w//64))
             tile = max(64, min(preferred_tile, grid_w//cols, grid_h))
             rows = max(1, min(self.scene.cme_rows, grid_h//tile))
+        names_only = self.scene.cme_text_tiles
+        row_height = tile
+        if names_only:
+            cols = max(1, min(12, grid_w // 190))
+            tile = max(64, grid_w // cols)
+            row_height = 30
+            rows = max(1, min(60, grid_h // row_height))
         self.capacity = cols*rows
         mats = filtered(self.scene); page = min(self.scene.cme_page,max(0,(len(mats)-1)//self.capacity))
         visible = mats[page*self.capacity:(page+1)*self.capacity]
         # Only draw occupied rows; capacity stays stable for pagination.
         draw_rows = max(1, (len(visible)+cols-1)//cols)
         draw_cols = min(cols, max(1, len(visible)))
-        width=max(draw_cols*tile+16, min(330,w-8)); height=draw_rows*tile+56+header_extra+extra_footer+quick_height+slot_height+prop_height
+        width=max(draw_cols*tile+16, min(330,w-8)); height=draw_rows*row_height+56+header_extra+extra_footer+quick_height+slot_height+prop_height
         if self.manual_size and not self.detached:
             # Match the dimensions used by the resize calculation. Otherwise
             # row-count changes alter the rendered height and shift the header.
@@ -4067,7 +4703,7 @@ class _GridRuntime:
             count = len(mats)
             title = f'Materials ({count})'
             header_space = width-80
-            if not self.minimized and width >= 280:
+            if not self.minimized and width >= 314:
                 # Compact header controls stay available even in narrow grids.
                 end_x = left+width-68
                 by = header_top-30
@@ -4077,7 +4713,9 @@ class _GridRuntime:
                             ('REFRESH','↻',28,False),
                             ('DELAY','Delay' if width >= 400 else 'D',45 if width >= 400 else 24,self.scene.cme_delayed_preview),
                             (1,'+',28,False),(-1,'−',28,False),
-                            ('LAYOUT',f'R{rows} C{cols}' if width >= 460 else 'RC',70 if width >= 460 else 28,False)]
+                            ('LAYOUT',f'R{rows} C{cols}' if width >= 460 else 'RC',70 if width >= 460 else 28,False),('SHADER','',32,False),('UV','UV',32,False),('TEXT_TILES','≡',30,names_only)]
+                if width < 440:
+                    controls = [(k, ('P' if k=='PROJECT' else 'S' if k=='SCENE' else 'RC' if k=='LAYOUT' else label), min(bw,22), on) for k,label,bw,on in controls]
                 for key,label,bw,on in controls:
                     bx=end_x-bw
                     enabled = not ((key == -1 and self.scene.cme_preview_size <= 2) or (key == 1 and self.scene.cme_preview_size >= 10))
@@ -4085,7 +4723,22 @@ class _GridRuntime:
                     rect(bx,by,bw,28,tint)
                     size=16 if key in {'REFRESH',1,-1} else 11
                     blf.size(0,size)
-                    text(bx+max(2,(bw-blf.dimensions(0,label)[0])/2),by+8,label,size)
+                    if key == 'SHADER':
+                        # Material/Shader Editor sphere glyph, matching the native editor icon.
+                        from math import sin, cos, pi
+                        ink = (.90,.92,.95,1)
+                        sh = self.shaders['color']
+                        def disc(cx,cy,r,color):
+                            pts = [(cx,cy)] + [(cx+r*cos(2*pi*i/32),cy+r*sin(2*pi*i/32)) for i in range(33)]
+                            batch = batch_for_shader(sh,'TRI_FAN',{'pos':pts})
+                            sh.bind(); sh.uniform_float('color',color); batch.draw(sh)
+                        cx,cy = bx+bw/2,by+14
+                        disc(cx,cy,9,ink)
+                        disc(cx,cy,7.7,tint)
+                        disc(cx-3,cy+3,1.9,ink)
+                        disc(cx-0.4,cy+4.5,0.9,ink)
+                    else:
+                        text(bx+max(2,(bw-blf.dimensions(0,label)[0])/2),by+8,label,size)
                     self.preview_size_bounds[key]=(bx,by,end_x,by+28)
                     end_x=bx-2
                 header_space=max(0,end_x-left-12)
@@ -4424,6 +5077,17 @@ class _GridRuntime:
             check_changes = idle and now-self.last_preview_check >= 1.0
             if check_changes: self.last_preview_check = now
             draw_order = sorted(enumerate(visible), key=lambda item: ((item[1].name,item[1].as_pointer()) not in self.dirty_previews, item[1]!=active, item[1].name!=self.hover_name, item[0]))
+            if names_only:
+                for i, mat in enumerate(visible):
+                    x = left+8+(i%cols)*tile
+                    y = header_top-32-(i//cols+1)*row_height
+                    rect(x+2,y+2,tile-4,row_height-4,(.15,.34,.57,1) if mat in sel or mat == active else (.20,.22,.25,1))
+                    label = ('P  ' if mat in pinned else '') + ('*  ' if mat in favorites else '') + mat.name
+                    blf.size(0,13)
+                    while len(label)>1 and blf.dimensions(0,label)[0]>tile-16: label=label[:-1]
+                    text(x+8,y+9,label,13)
+                    self.hit.append((x,y,x+tile,y+row_height,mat.name))
+                draw_order = []
             for i,mat in draw_order:
                 x=left+8+(i%cols)*tile; y=bottom+24+extra_footer+(draw_rows-1-i//cols)*tile
                 rect(x+3,y+3,tile-6,tile-6,(.15,.34,.57,1) if mat in sel else (.15,.17,.20,1))
@@ -4588,7 +5252,7 @@ class _GridRuntime:
                 text(x+8,y+8,name,12)
                 if mat == active: rect(x+3,y+3,tile-6,3,(.35,.67,1,1))
                 self.hit.append((x,y,x+tile,y+tile,mat.name))
-            if self.hover_visible and self.hover_name and not self.drop_drag and not self.minimized:
+            if not names_only and self.hover_visible and self.hover_name and not self.drop_drag and not self.minimized:
                 cx,cy = self.hover_cursor
                 name = next((n for a,b,c,d,n in self.hit if a<=cx<=c and b<=cy<=d),None)
                 mat = bpy.data.materials.get(name) if name == self.hover_name else None
@@ -4647,7 +5311,7 @@ class _GridRuntime:
                     rect(gx+4,gy+22,size-8,side,(.05,.05,.05,1))
                     key = (mat.name, mat.as_pointer())
                     fallback = self.fallback.get(key)
-                    preview = self.cache.get(key) or self.drop_texture or (fallback[1] if fallback else None)
+                    preview = None if names_only else self.cache.get(key) or self.drop_texture or (fallback[1] if fallback else None)
                     if preview:
                         texture,pw,ph = preview
                         scale = min(size-8,side)/max(pw,ph)
@@ -4718,6 +5382,75 @@ class CME_MT_material_context(bpy.types.Menu):
 
 
 _detached_windows = set()
+
+def _open_shader_window(context, mat):
+    """Duplicate the live editor without closing or repurposing the grid."""
+    wm = context.window_manager
+    before = {w.as_pointer() for w in wm.windows}
+    with context.temp_override(window=context.window, area=context.area, region=context.region):
+        if not bpy.ops.screen.area_dupli.poll():
+            raise RuntimeError('This editor cannot be opened in a separate window')
+        result = bpy.ops.screen.area_dupli('INVOKE_DEFAULT')
+    if 'FINISHED' not in result:
+        raise RuntimeError('Blender could not open the Shader Editor window')
+    new = [w for w in wm.windows if w.as_pointer() not in before]
+    if len(new) != 1:
+        raise RuntimeError('New editor window is not available')
+    win = new[0]
+    area = next((a for a in win.screen.areas if a.type in {'VIEW_3D', 'NODE_EDITOR'}), None)
+    if area is None:
+        raise RuntimeError('New window has no supported editor')
+    area.type = 'NODE_EDITOR'
+    area.ui_type = 'ShaderNodeTree'
+    space = area.spaces.active
+    space.shader_type = 'OBJECT'
+    space.show_region_ui = False
+    space.show_region_toolbar = False
+    tree = mat.node_tree if mat else None
+    if tree is not None:
+        space.pin = True
+        space.node_tree = tree
+        space.path.start(tree)
+    else:
+        space.pin = False
+    area.tag_redraw()
+
+
+def _open_uv_window(context):
+    wm = context.window_manager
+    before = {w.as_pointer() for w in wm.windows}
+    with context.temp_override(window=context.window, area=context.area, region=context.region):
+        if not bpy.ops.screen.area_dupli.poll():
+            raise RuntimeError('Cannot duplicate this editor')
+        result = bpy.ops.screen.area_dupli('INVOKE_DEFAULT')
+    if 'FINISHED' not in result:
+        raise RuntimeError('Could not open UV Editor window')
+    new = [w for w in wm.windows if w.as_pointer() not in before]
+    if len(new) != 1: raise RuntimeError('New UV window unavailable')
+    area = next((a for a in new[0].screen.areas if a.type in {'VIEW_3D','NODE_EDITOR','IMAGE_EDITOR'}), None)
+    if area is None: raise RuntimeError('No supported editor in new window')
+    area.type = 'IMAGE_EDITOR'
+    area.ui_type = 'UV'
+    area.tag_redraw()
+
+
+class CME_OT_open_uv_window(Operator):
+    bl_idname = 'cme.open_uv_window'
+    bl_label = 'Open UV Editor Window'
+    bl_description = 'Open a separate UV Editor window without replacing the current editor'
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.window and context.area and context.area.type in {'VIEW_3D', 'NODE_EDITOR', 'IMAGE_EDITOR'})
+
+    def execute(self, context):
+        try:
+            _open_uv_window(context)
+        except (RuntimeError, ReferenceError, AttributeError, TypeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
 
 class CME_OT_detach(Operator):
     bl_idname = 'cme.detach_grid'
@@ -4872,11 +5605,15 @@ def _register_keymaps(key=None):
     if config is None: return
     prefs = cme_prefs()
     key = key if key is not None else (prefs.grid_key if prefs else 'NONE')
-    if key == 'NONE': return
     for name, space in (('3D View', 'VIEW_3D'), ('Node Editor', 'NODE_EDITOR')):
-        km = config.keymaps.new(name=name, space_type=space, region_type='WINDOW')
-        kmi = km.keymap_items.new('cme.grid_single_key', key, 'PRESS')
-        _addon_keymaps.append((km, kmi))
+        if key != 'NONE':
+            km = config.keymaps.new(name=name, space_type=space, region_type='WINDOW')
+            kmi = km.keymap_items.new('cme.grid_single_key', key, 'PRESS')
+            _addon_keymaps.append((km, kmi))
+        if prefs and prefs.uv_key != 'NONE':
+            km = config.keymaps.new(name=name, space_type=space, region_type='WINDOW')
+            kmi = km.keymap_items.new('cme.open_uv_window', prefs.uv_key, 'PRESS', ctrl=prefs.uv_ctrl, shift=prefs.uv_shift, alt=prefs.uv_alt)
+            _addon_keymaps.append((km, kmi))
 
 
 def _unregister_keymaps():
@@ -4917,7 +5654,7 @@ def _preview_cache_updates(scene, depsgraph):
     if not changed and not trees and not image_changed: return
     now = monotonic()
     for grid in list(_grid_instances):
-        if grid.live_context() is None: continue
+        if grid.live_context() is None or grid.scene.cme_text_tiles: continue
         active = material(grid.scene)
         for key in list(grid.preview_signatures):
             if key[1] not in changed and not trees and not image_changed: continue
@@ -4933,7 +5670,7 @@ def _preview_cache_updates(scene, depsgraph):
         try: grid.redraw()
         except (ReferenceError,RuntimeError): pass
 
-classes = (CME_OT_rename_slot_material, CME_OT_vertex_blend, CME_OT_assign_grid_shortcut, CME_OT_grid_layout, CME_OT_custom_properties_popup, CME_OT_assign_grid_slot, CME_OT_edit_material_slot, CME_OT_material_slots_popup, CME_OT_alpha_source, CME_OT_ao_settings, CME_OT_remove_ao, CME_OT_orm_settings, CME_OT_remove_orm, CME_Preferences, CME_OT_quick_color, CME_OT_browse_channel_image, CME_OT_open_channel_image, CME_OT_choose_channel_image, CME_OT_remove_texture, CME_OT_disconnect_channel, CME_OT_reload_texture, CME_OT_override, CME_OT_isolate, CME_OT_clean_slots, CME_OT_copy_properties, CME_OT_paste_properties, CME_Slot, CME_OT_drop_material, CME_OT_detach, CME_OT_grid, CME_OT_grid_single_key, CME_OT_batch, CME_OT_action, CME_OT_assign_material, CME_OT_remove_all_materials, CME_OT_select_faces, CME_OT_material_options, CME_OT_preview, CME_OT_delete, CME_OT_refresh_previews, CME_MT_material_context, CME_PT_view, CME_PT_shader)
+classes = (CME_OT_bake_vertex_displacement, CME_OT_open_uv_window, CME_OT_rename_slot_material, CME_OT_vertex_blend, CME_OT_assign_grid_shortcut, CME_OT_grid_layout, CME_OT_custom_properties_popup, CME_OT_assign_grid_slot, CME_OT_edit_material_slot, CME_OT_material_slots_popup, CME_OT_alpha_source, CME_OT_ao_settings, CME_OT_remove_ao, CME_OT_orm_settings, CME_OT_remove_orm, CME_Preferences, CME_OT_quick_color, CME_OT_browse_channel_image, CME_OT_open_channel_image, CME_OT_choose_channel_image, CME_OT_remove_texture, CME_OT_disconnect_channel, CME_OT_reload_texture, CME_OT_override, CME_OT_isolate, CME_OT_clean_slots, CME_OT_copy_properties, CME_OT_paste_properties, CME_Slot, CME_OT_drop_material, CME_OT_detach, CME_OT_grid, CME_OT_grid_single_key, CME_OT_batch, CME_OT_action, CME_OT_assign_material, CME_OT_remove_all_materials, CME_OT_select_faces, CME_OT_material_options, CME_OT_preview, CME_OT_delete, CME_OT_refresh_previews, CME_MT_material_context, CME_PT_view, CME_PT_shader)
 def register():
     for cls in classes: bpy.utils.register_class(cls)
     _register_keymaps()
@@ -4961,6 +5698,7 @@ def register():
     bpy.types.Scene.cme_page = IntProperty(default=0,min=0)
     bpy.types.Scene.cme_project_scope = BoolProperty(default=False)
     bpy.types.Scene.cme_columns = IntProperty(default=3,min=1,max=12)
+    bpy.types.Scene.cme_text_tiles = BoolProperty(name="Material Names Only", default=False)
     bpy.types.Scene.cme_preview_size = IntProperty(default=5,min=2,max=10)
     bpy.types.Scene.cme_delayed_preview = BoolProperty(name="Delayed Preview", description="Keep cached thumbnails while editing; complex shaders use manual refresh", default=True)
     bpy.types.Scene.cme_search = bpy.props.StringProperty(default="")
@@ -4968,6 +5706,7 @@ def register():
     bpy.types.Scene.cme_grid_position = bpy.props.FloatVectorProperty(name='Material Grid Position', size=2, default=(0.5,0.5), min=0.0,max=1.0)
 
 def unregister():
+    for token in list(_vertex_live_sessions): _vertex_live_restore(token)
     for instance in list(_grid_instances): instance.close()
     bpy.types.UI_MT_button_context_menu.remove(_grid_shortcut_context_menu)
     _release_shader_pins(force=True)
@@ -4999,6 +5738,7 @@ def unregister():
     del bpy.types.Scene.cme_favorites
     del bpy.types.Scene.cme_selection
     del bpy.types.Scene.cme_rows
+    del bpy.types.Scene.cme_text_tiles
     del bpy.types.Scene.cme_preview_size
     del bpy.types.Scene.cme_delayed_preview
     del bpy.types.Scene.cme_search
