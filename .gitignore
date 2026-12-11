@@ -1,4 +1,4 @@
 __pycache__/
 *.py[cod]
 *.zip
-.blender/
+.pytest_cache/

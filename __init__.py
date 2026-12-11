@@ -104,6 +104,46 @@ def collect_scene_materials(scene):
             objects.extend(collection.all_objects)
     return found
 
+class CME_OT_scene_backface_culling(Operator):
+    bl_idname = 'cme.scene_backface_culling'
+    bl_label = 'Toggle Scene Backface Culling'
+    bl_description = 'Toggle viewport and Workbench render backface culling and apply it to all editable scene materials'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.area and context.area.type == 'VIEW_3D' and context.scene)
+
+    def execute(self, context):
+        shading = context.area.spaces.active.shading
+        enabled = not shading.show_backface_culling
+        materials = collect_scene_materials(context.scene)
+        try:
+            for ob in context.evaluated_depsgraph_get().objects:
+                materials.update(slot.material.original for slot in ob.material_slots if slot.material)
+        except (RuntimeError, ReferenceError, AttributeError):
+            pass
+        changed = skipped = 0
+        for mat in materials:
+            if not mat.is_editable or not hasattr(mat, 'use_backface_culling'):
+                skipped += 1
+                continue
+            try:
+                if mat.use_backface_culling != enabled:
+                    mat.use_backface_culling = enabled
+                    mat.update_tag()
+                    changed += 1
+            except (RuntimeError, AttributeError, TypeError):
+                skipped += 1
+        shading.show_backface_culling = enabled
+        context.scene.display.shading.show_backface_culling = enabled
+        for window in context.window_manager.windows:
+            for area in window.screen.areas:
+                area.tag_redraw()
+        self.report({'INFO'}, f"Backface culling {'ON' if enabled else 'OFF'}: {changed} materials changed, {skipped} skipped; Workbench synchronized")
+        return {'FINISHED'}
+
+
 def scene_materials(scene):
     key = scene.as_pointer()
     now = monotonic()
@@ -171,7 +211,7 @@ def pick_selected_mesh_materials(context):
 
 
 def principled(mat):
-    if not mat or not mat.use_nodes or not mat.node_tree:
+    if not mat or not mat.node_tree or (bpy.app.version < (5, 0, 0) and not mat.use_nodes):
         return None
     output = _material_output(mat)
     surface = output.inputs.get('Surface') if output else None
@@ -307,7 +347,7 @@ class CME_OT_action(Operator):
             return {'FINISHED'}
         if self.action == 'NEW':
             mat = bpy.data.materials.new('Material')
-            mat.use_nodes = True
+            if bpy.app.version < (5, 0, 0): mat.use_nodes = True
             remember(scene, mat)
             invalidate_materials()
             # Reuse the normal assignment workflow, including multi-slot confirmation.
@@ -374,15 +414,19 @@ class CME_OT_assign_material(Operator):
     bl_label = 'Assign Material to Selected Objects'
     bl_description = 'Assign active palette material; confirm before replacing multiple slots'
     bl_options = {'UNDO'}
-    target: PointerProperty(type=bpy.types.Material, options={'SKIP_SAVE'})
+    target_uid: bpy.props.StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
+    target_name: bpy.props.StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
     dialog_pending: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
-        return bool(context.scene and context.scene.cme_active and context.mode in {'OBJECT','EDIT_MESH'})
+        return bool(getattr(getattr(context, 'scene', None), 'cme_active', None) and getattr(context, 'mode', None) in {'OBJECT','EDIT_MESH'})
 
     def invoke(self, context, event):
-        self.target = material(context.scene)
+        mat = material(context.scene)
+        if mat is None: return {'CANCELLED'}
+        self.target_uid = str(mat.session_uid)
+        self.target_name = mat.name
         self.dialog_pending = False
         if context.mode == 'OBJECT' and any(len(o.material_slots)>1 for o in context.selected_editable_objects):
             self.dialog_pending = True
@@ -391,16 +435,27 @@ class CME_OT_assign_material(Operator):
                 confirm_text='Replace All Slots', cancel_default=True)
         return self.execute(context)
 
+    def resolve_target(self, context):
+        if not self.target_uid:
+            return material(context.scene)
+        mat = bpy.data.materials.get(self.target_name)
+        if mat is not None and str(mat.session_uid) == self.target_uid:
+            return mat
+        return next((m for m in bpy.data.materials if str(m.session_uid) == self.target_uid), None)
+
     def draw(self, context):
+        mat = self.resolve_target(context)
         self.layout.label(text='Replace all material slots on selected objects?', icon='ERROR')
-        self.layout.label(text='New material: ' + (self.target.name if self.target else 'None'))
+        self.layout.label(text='New material: ' + (mat.name if mat else 'Unavailable'))
         self.layout.label(text='All faces will use this material. Other objects are preserved.')
 
     def execute(self, context):
         allowed = self.dialog_pending
         self.dialog_pending = False
-        mat = self.target or material(context.scene)
-        if not mat: return {'CANCELLED'}
+        mat = self.resolve_target(context)
+        if mat is None:
+            self.report({'WARNING'}, 'Target material is no longer available')
+            return {'CANCELLED'}
         if context.mode == 'EDIT_MESH':
             for ob in context.objects_in_mode_unique_data:
                 if ob.type != 'MESH' or not ob.data.is_editable: continue
@@ -846,7 +901,7 @@ def _material_custom_keys(mat):
 
 
 # Optional pipeline integration is deliberately manual; never execute on load.
-# A single saved key controls both supported editors. No modifier fields.
+# Optional grid and editor bindings; no shortcut is assigned on a fresh install.
 _GRID_KEYS = (('NONE', 'Unassigned', 'No shortcut until explicitly assigned'),) + tuple((k, k, '') for k in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') + tuple(
     (k, str(i), '') for i, k in enumerate(('ZERO','ONE','TWO','THREE','FOUR','FIVE','SIX','SEVEN','EIGHT','NINE'))
 ) + tuple((f'F{i}', f'F{i}', '') for i in range(1, 25)) + tuple(
@@ -864,76 +919,272 @@ _GRID_KEYS = (('NONE', 'Unassigned', 'No shortcut until explicitly assigned'),) 
 ) + tuple((f'NUMPAD_{i}', f'Numpad {i}', '') for i in range(10))
 
 
-def _restore_grid_binding(context, key):
-    _unregister_keymaps()
+_SHORTCUT_FIELDS = ('key', 'ctrl', 'shift', 'alt', 'oskey')
+_SHORTCUT_TARGETS = ('grid', 'uv', 'shader', 'bake')
+_SHORTCUT_LABELS = {'grid':'Material Grid', 'uv':'UV Editor', 'shader':'Shader Editor', 'bake':'Baking'}
+_SHORTCUT_OPS = {'grid':'cme.open_material_grid', 'uv':'cme.open_uv_window', 'shader':'cme.open_shader_window', 'bake':'cme.open_baking'}
+# Ctrl+Alt+U is Preferences and Ctrl+Alt+B clears the render region.
+# Use a consistent three-modifier chord for all four recommended bindings.
+_SHORTCUT_DEFAULTS = {'grid':('M',True,True,True,False), 'uv':('U',True,True,True,False), 'shader':('E',True,True,True,False), 'bake':('B',True,True,True,False)}
+_LEGACY_GRID_OPS = {'cme.grid_single_key', 'cme.clickable_grid'}
+_shortcut_notices = {}
+_editing_editor_shortcut = False
+
+
+def _refresh_keyconfigs(configs):
+    update = getattr(configs, 'update', None)
+    if update is not None:
+        try: update(keep_properties=True)
+        except TypeError: update()
+
+
+def _restore_grid_binding(context, key, reset_prefixes=()):
+    # The merged user keymap belongs to Blender and the user. Never delete or
+    # restore its items. Synchronize our own add-on entries in place instead.
     _register_keymaps(key)
+    _refresh_keyconfigs(bpy.context.window_manager.keyconfigs)
+
+
+def _migrate_shortcut_preferences(prefs):
+    global _editing_editor_shortcut
+    if prefs is None or getattr(prefs, 'shortcut_shift_defaults_migrated', False): return
+    previous_editing = _editing_editor_shortcut
+    _editing_editor_shortcut = True
+    try:
+        for prefix in ('grid','uv','shader'):
+            explicit_key = prefs.is_property_set(prefix+'_key')
+            explicit_mods = any(prefs.is_property_set(prefix+'_'+f) for f in _SHORTCUT_FIELDS[1:])
+            if not prefs.shortcut_defaults_migrated:
+                if explicit_key:
+                    for field in ('ctrl','alt'):
+                        name=prefix+'_'+field
+                        if not prefs.is_property_set(name): setattr(prefs,name,False)
+                elif explicit_mods:
+                    setattr(prefs,prefix+'_key','NONE')
+            # Old saved custom bindings used Shift=False when the value was
+            # not stored. Do not silently add Shift to their custom chord.
+            if (explicit_key or explicit_mods) and not prefs.is_property_set(prefix+'_shift'):
+                setattr(prefs,prefix+'_shift',False)
+        prefs.shortcut_defaults_migrated=True
+        prefs.shortcut_shift_defaults_migrated=True
+    finally:
+        _editing_editor_shortcut = previous_editing
 
 
 def _update_grid_key(self, context):
-    _restore_grid_binding(context, self.grid_key)
+    if not _editing_editor_shortcut:
+        _restore_grid_binding(context, self.grid_key)
 
 
 def _update_uv_key(self, context):
-    _restore_grid_binding(context, self.grid_key)
+    _update_grid_key(self, context)
+
+
+def _update_editor_key(self, context):
+    _update_grid_key(self, context)
+
+
+def _shortcut_binding(prefs, prefix):
+    return tuple(getattr(prefs, prefix + '_' + field) for field in _SHORTCUT_FIELDS)
+
+
+def _shortcut_text(binding):
+    key, ctrl, shift, alt, oskey = binding
+    if key == 'NONE': return 'Unassigned'
+    labels = [label for label, on in zip(('Ctrl','Shift','Alt','OS Key'), (ctrl,shift,alt,oskey)) if on]
+    labels.append(next((label for ident,label,_ in _GRID_KEYS if ident==key),key))
+    return ' + '.join(labels)
+
+
+def _shortcut_conflict(prefs, prefix, binding):
+    if binding[0] == 'NONE': return None
+    return next((other for other in _SHORTCUT_TARGETS if other != prefix and _shortcut_binding(prefs,other)==binding), None)
+
+
+def _load_shortcut(operator, context, prefix):
+    prefs=cme_prefs()
+    if prefs is None: return False
+    for field,value in zip(_SHORTCUT_FIELDS,_shortcut_binding(prefs,prefix)):
+        setattr(operator,field,value)
+    # Reflect an explicitly customized native keymap entry when it has a supported key and exact modifiers.
+    config=context.window_manager.keyconfigs.user
+    if config and context.area:
+        km=config.keymaps.get('Node Editor' if context.area.type=='NODE_EDITOR' and prefix!='bake' else '3D View')
+        if km:
+            item=next((i for i in km.keymap_items if i.idname==_SHORTCUT_OPS[prefix] and i.active and i.value=='PRESS' and not i.any and i.key_modifier=='NONE' and all(getattr(i,f) in (0,1) for f in _SHORTCUT_FIELDS[1:])),None)
+            if item and item.type in {k[0] for k in _GRID_KEYS}:
+                operator.key=item.type
+                for field in _SHORTCUT_FIELDS[1:]: setattr(operator,field,bool(getattr(item,field)))
+    return True
+
+
+def _draw_shortcut(operator):
+    layout=operator.layout
+    layout.prop(operator,'key')
+    row=layout.row(align=True); row.enabled=operator.key!='NONE'
+    for field in _SHORTCUT_FIELDS[1:]: row.prop(operator,field,toggle=True)
+    layout.label(text='Unassigned removes the add-on binding')
+    layout.label(text=_shortcut_text(tuple(getattr(operator,f) for f in _SHORTCUT_FIELDS)))
+
+
+def _apply_shortcut(operator, context, prefix):
+    global _editing_editor_shortcut
+    prefs=cme_prefs()
+    if prefs is None: return {'CANCELLED'}
+    binding=tuple(getattr(operator,field) for field in _SHORTCUT_FIELDS)
+    conflict=_shortcut_conflict(prefs,prefix,binding)
+    if conflict:
+        operator.report({'WARNING'},'Shortcut already assigned to '+_SHORTCUT_LABELS[conflict])
+        return {'CANCELLED'}
+    old=_shortcut_binding(prefs,prefix)
+    _editing_editor_shortcut=True
+    try:
+        for field,value in zip(_SHORTCUT_FIELDS,binding): setattr(prefs,prefix+'_'+field,value)
+        _restore_grid_binding(context,prefs.grid_key,reset_prefixes=(prefix,))
+    except (RuntimeError, ValueError, TypeError, ReferenceError) as exc:
+        try:
+            for field,value in zip(_SHORTCUT_FIELDS,old): setattr(prefs,prefix+'_'+field,value)
+            _restore_grid_binding(context,prefs.grid_key)
+        except Exception as rollback:
+            operator.report({'ERROR'},'Shortcut rollback failed: '+str(rollback))
+        operator.report({'ERROR'},str(exc)); return {'CANCELLED'}
+    finally:
+        _editing_editor_shortcut=False
+    notices=list(_shortcut_notices.get(prefix,()))
+    if binding[0]!='NONE':
+        for status in _effective_shortcut_status(context.window_manager.keyconfigs if context else bpy.context.window_manager.keyconfigs,prefix,binding):
+            if status.endswith((': not bound', ': disabled in native keymap')): notices.append(status)
+    operator.report({'WARNING'} if notices else {'INFO'},_SHORTCUT_LABELS[prefix]+': '+_shortcut_text(binding)+('; '+notices[0] if notices else '; save preferences to retain it'))
+    return {'FINISHED'}
+
+
+class CME_OT_assign_editor_shortcut(Operator):
+    bl_idname = 'cme.assign_editor_shortcut'
+    bl_label = 'Assign Editor Shortcut'
+    bl_description = 'Add, change or remove the shortcut for opening a separate editor window'
+    target: bpy.props.EnumProperty(items=(('UV', 'UV Editor', ''), ('SHADER', 'Shader Editor', ''), ('BAKE','Baking','')), default='UV')
+    key: bpy.props.EnumProperty(name='Key', items=_GRID_KEYS, default='NONE')
+    ctrl: BoolProperty(name='Ctrl', default=False)
+    shift: BoolProperty(name='Shift', default=False)
+    alt: BoolProperty(name='Alt', default=False)
+    oskey: BoolProperty(name='OS Key', default=False)
+
+    def invoke(self, context, event):
+        if not _load_shortcut(self,context,self.target.lower()): return {'CANCELLED'}
+        return context.window_manager.invoke_props_dialog(self,width=340)
+
+    def draw(self, context):
+        self.layout.label(text='Open '+_SHORTCUT_LABELS[self.target.lower()]+' Window')
+        _draw_shortcut(self)
+
+    def execute(self, context):
+        return _apply_shortcut(self,context,self.target.lower())
 
 
 class CME_OT_assign_grid_shortcut(Operator):
     bl_idname = 'cme.assign_grid_shortcut'
     bl_label = 'Assign Grid Shortcut'
-    bl_description = 'Assign or restore the material grid shortcut, even after removing it'
+    bl_description = 'Add, change or remove the material grid shortcut with optional modifier keys'
     key: bpy.props.EnumProperty(name='Key', items=_GRID_KEYS, default='NONE')
+    ctrl: BoolProperty(name='Ctrl', default=False)
+    shift: BoolProperty(name='Shift', default=False)
+    alt: BoolProperty(name='Alt', default=False)
+    oskey: BoolProperty(name='OS Key', default=False)
 
     def invoke(self, context, event):
-        prefs = cme_prefs()
-        self.key = prefs.grid_key if prefs else 'NONE'
-        config = context.window_manager.keyconfigs.user
-        if config and context.area:
-            km = config.keymaps.get('Node Editor' if context.area.type == 'NODE_EDITOR' else '3D View')
-            if km:
-                item = next((i for i in km.keymap_items if i.idname == 'cme.grid_single_key' and i.active), None)
-                if item and item.type in {k[0] for k in _GRID_KEYS}: self.key = item.type
-        return context.window_manager.invoke_props_dialog(self, width=260)
+        if not _load_shortcut(self,context,'grid'): return {'CANCELLED'}
+        return context.window_manager.invoke_props_dialog(self,width=340)
 
     def draw(self, context):
-        self.layout.prop(self, 'key')
+        _draw_shortcut(self)
 
     def execute(self, context):
+        return _apply_shortcut(self,context,'grid')
+
+
+class CME_OT_restore_default_shortcuts(Operator):
+    bl_idname='cme.restore_default_shortcuts'
+    bl_label='Restore Default Shortcuts'
+    bl_description='Restore the four recommended add-on shortcuts; native user keymap overrides are not modified'
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self,event)
+
+    def execute(self, context):
+        global _editing_editor_shortcut
+        prefs=cme_prefs()
+        if prefs is None: return {'CANCELLED'}
+        old={p:_shortcut_binding(prefs,p) for p in _SHORTCUT_TARGETS}
+        _editing_editor_shortcut=True
         try:
-            prefs = cme_prefs()
-            if prefs and prefs.grid_key != self.key:
-                prefs.grid_key = self.key
-            else:
-                _restore_grid_binding(context, self.key)
-        except (RuntimeError, ValueError, TypeError, ReferenceError) as exc:
-            self.report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
-        self.report({'INFO'}, 'Material grid shortcut assigned: ' + self.key)
+            for p,binding in _SHORTCUT_DEFAULTS.items():
+                for field,value in zip(_SHORTCUT_FIELDS,binding): setattr(prefs,p+'_'+field,value)
+            _restore_grid_binding(context,prefs.grid_key,reset_prefixes=_SHORTCUT_TARGETS)
+        except Exception as exc:
+            try:
+                for p,binding in old.items():
+                    for field,value in zip(_SHORTCUT_FIELDS,binding): setattr(prefs,p+'_'+field,value)
+                _restore_grid_binding(context,prefs.grid_key)
+            except Exception as rollback:
+                self.report({'ERROR'},'Shortcut rollback failed: '+str(rollback))
+            self.report({'ERROR'},str(exc)); return {'CANCELLED'}
+        finally:
+            _editing_editor_shortcut=False
+        self.report({'WARNING'} if _shortcut_notices else {'INFO'}, 'Defaults restored; see effective shortcut status in preferences. Native user overrides are retained.')
         return {'FINISHED'}
 
 
 def _grid_shortcut_context_menu(self, context):
     op = getattr(context, 'button_operator', None)
-    if op is not None and op.bl_rna.identifier in {'CME_OT_grid_single_key', 'CME_OT_grid'}:
+    if op is None: return
+    identifier=op.bl_rna.identifier
+    if identifier in {'CME_OT_grid_single_key', 'CME_OT_clickable_grid', 'CME_OT_open_material_grid', 'CME_OT_grid'}:
         self.layout.separator()
-        self.layout.operator('cme.assign_grid_shortcut', text='Assign Grid Shortcut', icon='KEYINGSET')
+        self.layout.operator('cme.assign_grid_shortcut', text='Add / Change Grid Shortcut', icon='KEYINGSET')
+    else:
+        prefix={'CME_OT_open_uv_window':'uv','CME_OT_open_shader_window':'shader','CME_OT_open_baking':'bake'}.get(identifier)
+        if prefix:
+            self.layout.separator()
+            self.layout.operator('cme.assign_editor_shortcut',text='Add / Change '+_SHORTCUT_LABELS[prefix]+' Shortcut',icon='KEYINGSET').target=prefix.upper()
 
 
 class CME_Preferences(bpy.types.AddonPreferences):
     bl_idname = __package__ or __name__
-    grid_key: bpy.props.EnumProperty(name='Shortcut Key', items=_GRID_KEYS, default='NONE', update=_update_grid_key)
-    uv_key: bpy.props.EnumProperty(name='UV Editor Shortcut', items=_GRID_KEYS, default='NONE', update=_update_uv_key)
-    uv_ctrl: BoolProperty(name='Ctrl', default=False, update=_update_uv_key)
-    uv_shift: BoolProperty(name='Shift', default=False, update=_update_uv_key)
-    uv_alt: BoolProperty(name='Alt', default=False, update=_update_uv_key)
+    grid_key: bpy.props.EnumProperty(name='Shortcut Key', items=_GRID_KEYS, default='M', update=_update_grid_key)
+    grid_ctrl: BoolProperty(name='Ctrl', default=True, update=_update_grid_key)
+    grid_shift: BoolProperty(name='Shift', default=True, update=_update_grid_key)
+    grid_alt: BoolProperty(name='Alt', default=True, update=_update_grid_key)
+    grid_oskey: BoolProperty(name='OS Key', default=False, update=_update_grid_key)
+    uv_key: bpy.props.EnumProperty(name='UV Editor Shortcut', items=_GRID_KEYS, default='U', update=_update_uv_key)
+    uv_ctrl: BoolProperty(name='Ctrl', default=True, update=_update_uv_key)
+    uv_shift: BoolProperty(name='Shift', default=True, update=_update_uv_key)
+    uv_alt: BoolProperty(name='Alt', default=True, update=_update_uv_key)
+    uv_oskey: BoolProperty(name='OS Key', default=False, update=_update_uv_key)
+    shader_key: bpy.props.EnumProperty(name='Shader Editor Shortcut', items=_GRID_KEYS, default='E', update=_update_editor_key)
+    shader_ctrl: BoolProperty(name='Ctrl', default=True, update=_update_editor_key)
+    shader_shift: BoolProperty(name='Shift', default=True, update=_update_editor_key)
+    shader_alt: BoolProperty(name='Alt', default=True, update=_update_editor_key)
+    shader_oskey: BoolProperty(name='OS Key', default=False, update=_update_editor_key)
+    bake_key: bpy.props.EnumProperty(name='Baking Shortcut', items=_GRID_KEYS, default='B', update=_update_editor_key)
+    bake_ctrl: BoolProperty(name='Ctrl', default=True, update=_update_editor_key)
+    bake_shift: BoolProperty(name='Shift', default=True, update=_update_editor_key)
+    bake_alt: BoolProperty(name='Alt', default=True, update=_update_editor_key)
+    bake_oskey: BoolProperty(name='OS Key', default=False, update=_update_editor_key)
+    shortcut_defaults_migrated: BoolProperty(default=False, options={'HIDDEN'})
+    shortcut_shift_defaults_migrated: BoolProperty(default=False, options={'HIDDEN'})
     auto_native_previews: BoolProperty(name='Automatically Render Material Previews', default=False, description='Enable automatic native preview jobs; may stall with remote textures. Manual refresh remains available')
     def draw(self, context):
-        self.layout.prop(self, 'grid_key', text='Material Grid Shortcut')
-        self.layout.operator('cme.assign_grid_shortcut', text='Assign / Restore Grid Shortcut', icon='KEYINGSET')
-        box = self.layout.box()
-        box.label(text='Open UV Editor Window')
-        box.prop(self, 'uv_key', text='Key')
-        row = box.row(align=True)
-        for prop in ('uv_ctrl', 'uv_shift', 'uv_alt'): row.prop(self, prop, toggle=True)
+        self.layout.operator('cme.restore_default_shortcuts',icon='LOOP_BACK')
+        for prefix in _SHORTCUT_TARGETS:
+            box=self.layout.box()
+            box.label(text=_SHORTCUT_LABELS[prefix]+' Shortcut: '+_shortcut_text(_shortcut_binding(self,prefix)))
+            if prefix=='grid':
+                box.operator('cme.assign_grid_shortcut',text='Add / Change Grid Shortcut',icon='KEYINGSET')
+            else:
+                box.operator('cme.assign_editor_shortcut',text='Add / Change '+_SHORTCUT_LABELS[prefix]+' Shortcut',icon='KEYINGSET').target=prefix.upper()
+            for notice in _shortcut_notices.get(prefix,()): box.label(text=notice,icon='ERROR')
+            for status in _effective_shortcut_status(context.window_manager.keyconfigs,prefix,_shortcut_binding(self,prefix)):
+                box.label(text=status)
         self.layout.prop(self, 'auto_native_previews')
         self.layout.label(text='Previews are cached in memory; no background disk scans')
 
@@ -1277,9 +1528,7 @@ def _set_tint_mask(mat, n, image):
     if n.inputs[0].is_linked and not mul:
         raise ValueError('Tint factor has a custom connection; disconnect it first')
     if tex and tex.image == image: return
-    if image.colorspace_settings.name != 'Non-Color':
-        image = image.copy()
-        image.colorspace_settings.name = 'Non-Color'
+    image = _cme_image_variant(image, 'Non-Color')
     if not mul:
         mul = tree.nodes.new('ShaderNodeMath')
         mul.operation = 'MULTIPLY'; mul.use_clamp = True
@@ -1806,28 +2055,15 @@ def _assign_image_target(material_name, node_name, channel, image):
                 desired = 'sRGB'
             elif channels and not channels.intersection({'Base Color','Emission Color'}):
                 desired = 'Non-Color'
-    if desired and image.colorspace_settings.name != desired:
-        # Never change the interpretation of an image already used elsewhere.
-        original = image
-        if image.users or not image.is_editable:
-            image = image.copy()
-        try:
-            image.colorspace_settings.name = desired
-        except (RuntimeError, TypeError, ValueError):
-            if image != original and not image.users:
-                bpy.data.images.remove(image)
-            raise
+    if desired:
+        image = _cme_image_variant(image, desired)
     if channel == 'ORM' or (node is not None and node.get('cme_orm_role') == 'texture'):
-        if image.colorspace_settings.name != 'Non-Color':
-            if image.users or not image.is_editable: image = image.copy()
-            image.colorspace_settings.name = 'Non-Color'
+        image = _cme_image_variant(image, 'Non-Color')
         tex = _orm_node(mat)
         _orm_apply(mat,image,tex.get('cme_orm_ao','Red') if tex else 'Red',tex.get('cme_orm_rough','Green') if tex else 'Green',tex.get('cme_orm_metal','Blue') if tex else 'Blue',bool(tex.get('cme_orm_use_metal',True)) if tex else True)
         return
     if channel == 'AO' or (node is not None and node.get('cme_ao_role') == 'texture'):
-        if image.colorspace_settings.name != 'Non-Color':
-            if image.users or not image.is_editable: image = image.copy()
-            image.colorspace_settings.name = 'Non-Color'
+        image = _cme_image_variant(image, 'Non-Color')
         mix = _ao_mix_node(mat)
         _ao_apply(mat, image, mix.inputs[0].default_value if mix and mix.type == 'MIX_RGB' else None)
         return
@@ -2252,12 +2488,12 @@ class CME_OT_vertex_blend(Operator):
     bl_options = {'UNDO'}
     live_token: bpy.props.StringProperty(default='',options={'HIDDEN','SKIP_SAVE'})
     dialog_token: bpy.props.StringProperty(default='',options={'HIDDEN','SKIP_SAVE'})
-    blend_mode: bpy.props.EnumProperty(name='Blend Mode',items=[('RGBAWB','RGBA + White + Black - 6 layers','RGB color mask plus white, black and alpha overlay; texture masks only'),('RGBWB','RGB + White + Black - 5 layers','Independent white and black layers plus RGB'),('RGBW','RGB + White - 4 layers','White or black base, plus red, green and blue painted layers'),('RGB','RGB - 3 layers','Normalized RGB weights'),('ALPHA','Alpha - 2 layers','Vertex alpha interpolates layer 1 and 2')],default='RGBW')
+    blend_mode: bpy.props.EnumProperty(name='Blend Mode',items=[('RGBAWB','RGBA + White + Black - 6 layers','RGB color mask plus white, black and alpha overlay; texture masks only'),('RGBWB','RGB + White + Black - 5 layers','Independent white and black layers plus RGB'),('RGBW','RGB + White - 4 layers','White or black base, plus red, green and blue painted layers'),('RGB','RGB - 3 layers','Normalized RGB weights'),('ALPHA','Two Layers','Choose black/white, alpha, RGB channels or a color pair')],default='RGBW')
     mask_source: bpy.props.EnumProperty(name='Blend Source',items=[('VERTEX','Vertex Colors','Paint mesh color attributes'),('TEXTURE','RGB / Alpha Texture Mask','Use a UV-mapped image instead of vertex colors')],default='VERTEX')
     mask_image: bpy.props.StringProperty(name='Blend Mask Image')
     mask_path: bpy.props.StringProperty(name='Open Mask',subtype='FILE_PATH')
     mask_layout: bpy.props.EnumProperty(name='Mask Layout',items=[('PACKED','Packed RGBA Channels','Independent channel weights; fifth layer uses remaining weight'),('LEGACY','RGB Paint Colors','Interpret white and black as paint colors, as in older materials')],default='PACKED')
-    alpha_mask_channel: bpy.props.EnumProperty(name='Two-layer Mask Channel',items=[(x,x.title(),'') for x in ('ALPHA','RED','GREEN','BLUE','LUMINANCE')],default='ALPHA')
+    alpha_mask_channel: bpy.props.EnumProperty(name='Blend Colors / Channel',items=[('ALPHA','Alpha','Alpha 0 to 1'),('LUMINANCE','Black / White','Grayscale RGB: black selects layer 1, white selects layer 2'),('RED','Black / Red','Red channel'),('GREEN','Black / Green','Green channel'),('BLUE','Black / Blue','Blue channel'),('RG','Red / Green','Normalized red and green weights'),('RB','Red / Blue','Normalized red and blue weights'),('GB','Green / Blue','Normalized green and blue weights')],default='ALPHA')
     attribute: bpy.props.StringProperty(name='Color Attribute',default='BlendMask')
     material_name: bpy.props.StringProperty(name='Material Name',default='Vertex Blend')
     existing_material: bpy.props.StringProperty(default='',options={'HIDDEN','SKIP_SAVE'})
@@ -2315,7 +2551,7 @@ class CME_OT_vertex_blend(Operator):
             self.attribute=mat.get('cme_vertex_blend_attribute','BlendMask')
             self.mask_source=mat.get('cme_blend_mask_source','VERTEX')
             self.mask_layout=mat.get('cme_blend_mask_layout','LEGACY') if self.mask_source=='TEXTURE' else 'PACKED'
-            self.alpha_mask_channel=mat.get('cme_blend_alpha_channel','ALPHA')
+            self.alpha_mask_channel=mat.get('cme_blend_alpha_channel','ALPHA') if self.mask_source=='TEXTURE' or mat.get('cme_vertex_two_layer_colors') else 'ALPHA'
             mask_node=next((x for x in mat.node_tree.nodes if x.type=='TEX_IMAGE' and x.get('cme_blend_mask')),None)
             if mask_node and mask_node.image: self.mask_image=mask_node.image.name
             self.height_lerp=bool(mat.get('cme_vertex_height_lerp',False))
@@ -2396,7 +2632,7 @@ class CME_OT_vertex_blend(Operator):
             l.prop_search(self,'mask_image',bpy.data,'images',text='RGBA Mask')
             if self.blend_mode not in {'ALPHA','RGBAWB'}: l.prop(self,'mask_layout')
             l.prop(self,'mask_path')
-            if self.blend_mode=='ALPHA': l.prop(self,'alpha_mask_channel')
+        if self.blend_mode=='ALPHA': l.prop(self,'alpha_mask_channel')
         l.prop(self,'assign')
         box=l.box(); box.label(text='Texture Mapping (all layers; mask unchanged)')
         row=box.row(align=True); row.prop(self,'uv_tiling'); row.prop(self,'uv_offset'); row.prop(self,'uv_rotation')
@@ -2415,10 +2651,14 @@ class CME_OT_vertex_blend(Operator):
             l.label(text='RGB + white + black; alpha overlays Layer 6 (0 = RGB colors, 1 = alpha layer).')
         elif packed_mask and self.blend_mode!='ALPHA':
             l.label(text={'RGBWB':'R/G/B/A = Layers 1–4; unused weight = Layer 5 base.','RGBW':'R/G/B/A = Layers 1–4; zero weights select Layer 4.','RGB':'R/G/B = Layers 1–3; zero weights select Layer 1.'}[self.blend_mode])
+        elif self.blend_mode=='ALPHA':
+            pair={'ALPHA':('Alpha 0','Alpha 1'),'LUMINANCE':('Black','White'),'RED':('Black','Red'),'GREEN':('Black','Green'),'BLUE':('Black','Blue'),'RG':('Red','Green'),'RB':('Red','Blue'),'GB':('Green','Blue')}[self.alpha_mask_channel]
+            l.label(text=f'{pair[0]} = Layer 1; {pair[1]} = Layer 2. Intermediate values blend both.')
         else: l.label(text={'RGBWB':'White = Layer 4; black = Layer 5; RGB = Layers 1–3.','RGBW':'White / black = Layer 4 base; paint pure red, green or blue for Layers 1–3.','RGB':'RGB: black defaults to layer 1.','ALPHA':'Paint alpha: 0 = layer 1, 1 = layer 2.'}[self.blend_mode])
         # Display every layer simultaneously in a compact channel matrix.
         count = {'RGBAWB':6,'RGBWB':5,'RGBW':4,'RGB':3,'ALPHA':2}[self.blend_mode]
         labels = ('Red','Green','Blue','White','Black','Alpha') if count == 6 else ('Red','Green','Blue','White / Base','Black') if count == 5 else ('Red','Green','Blue','White / Base') if count == 4 else ('Red', 'Green', 'Blue') if count == 3 else ('Alpha 0', 'Alpha 1')
+        if count==2: labels=pair
         if packed_mask and count>=4: labels=('Red','Green','Blue','Alpha','Base / Remainder')[:count]
         header = l.row(align=True)
         split = header.split(factor=0.16, align=True)
@@ -2499,14 +2739,28 @@ class CME_OT_vertex_blend(Operator):
             self.report({'ERROR'},'Existing blend material is no longer editable'); return {'CANCELLED'}
         if self.height_lerp and not any(getattr(self,f'path_{i}_5').strip() or bpy.data.images.get(getattr(self,f'image_{i}_5')) for i in range(1,{'RGBAWB':7,'RGBWB':6,'RGBW':5,'RGB':4,'ALPHA':3}[self.blend_mode])):
             self.report({'WARNING'},'Height Lerp requires at least one height image'); return {'CANCELLED'}
-        mat=existing if existing else bpy.data.materials.new(self.material_name or 'Vertex Blend')
-        mat.use_nodes=True
-        t=mat.node_tree; n=t.nodes; link=t.links.new
-        old_nodes=list(n)
-        old_ids={x.as_pointer() for x in old_nodes}
-        old_output=next((x for x in old_nodes if x.type=='OUTPUT_MATERIAL' and x.is_active_output),None)
+        # Validate before creating or modifying datablocks.
+        if self.assign and self.mask_source=='VERTEX':
+            if ob.data.color_attributes.get(attr) is None and ob.data.attributes.get(attr) is not None:
+                self.report({'ERROR'},f'Attribute {attr!r} exists but is not a color attribute')
+                return {'CANCELLED'}
+        previous_images={image.session_uid for image in bpy.data.images}
+        image_variants={}
+        mat=None; n=None; old_nodes=[]; old_ids=set(); old_output=None; old_active=None
+        old_metadata={}; missing_metadata=set(); old_name=None
+        old_mesh=None; copied_mesh=None; new_color=None; old_color_state=None
+        old_slot=None; old_slot_link=None; slot_index=None; appended=False; slot_touched=False
         committed=False
         try:
+            mat=existing if existing else bpy.data.materials.new(self.material_name or 'Vertex Blend')
+            if bpy.app.version < (5, 0, 0): mat.use_nodes=True
+            t=mat.node_tree
+            if t is None: raise RuntimeError('Material has no shader node tree')
+            n=t.nodes; link=t.links.new
+            old_nodes=list(n); old_ids={x.as_pointer() for x in old_nodes}
+            old_output=next((x for x in old_nodes if x.type=='OUTPUT_MATERIAL' and x.is_active_output),None)
+            old_active=n.active
+            old_name=mat.name
             shader=n.new('ShaderNodeBsdfPrincipled'); shader.location=(1150,400)
             output=n.new('ShaderNodeOutputMaterial'); output.location=(1500,400)
             link(shader.outputs['BSDF'],output.inputs['Surface'])
@@ -2520,10 +2774,10 @@ class CME_OT_vertex_blend(Operator):
                 link(layer_uv,mapping.inputs['Vector']); layer_uv=mapping.outputs['Vector']
 
             if self.mask_source=='TEXTURE':
-                image=_cme_data_image(self.mask_image,self.mask_path)
+                image=_cme_data_image(self.mask_image,self.mask_path,cache=image_variants)
                 if image is None: raise ValueError('Choose an RGB / alpha mask image')
                 if (self.mask_layout=='PACKED' or self.blend_mode=='RGBAWB') and image.alpha_mode!='CHANNEL_PACKED':
-                    image=image.copy(); image.alpha_mode='CHANNEL_PACKED'
+                    image=_cme_image_variant(image, alpha_mode='CHANNEL_PACKED', cache=image_variants)
                 vc=n.new('ShaderNodeTexImage'); vc.image=image; vc.label='RGB Texture Blend Mask'; vc['cme_blend_mask']=True; vc.location=(-1050,650)
                 link(uv.outputs['UV'],vc.inputs['Vector'])
             else:
@@ -2576,11 +2830,15 @@ class CME_OT_vertex_blend(Operator):
                     count=3
             else:
                 factor=vc.outputs['Alpha']
-                if self.mask_source=='TEXTURE' and self.alpha_mask_channel!='ALPHA':
+                if self.alpha_mask_channel!='ALPHA':
                     if self.alpha_mask_channel=='LUMINANCE':
                         bw=n.new('ShaderNodeRGBToBW'); link(vc.outputs['Color'],bw.inputs[0]); factor=bw.outputs[0]
                     else:
-                        sep=n.new('ShaderNodeSeparateColor'); sep.mode='RGB'; link(vc.outputs['Color'],sep.inputs[0]); factor=sep.outputs[self.alpha_mask_channel.title()]
+                        sep=n.new('ShaderNodeSeparateColor'); sep.mode='RGB'; link(vc.outputs['Color'],sep.inputs[0])
+                        if self.alpha_mask_channel in {'RG','RB','GB'}:
+                            a,b=[sep.outputs[{'R':'Red','G':'Green','B':'Blue'}[c]] for c in self.alpha_mask_channel]
+                            factor=math('DIVIDE',b,math('ADD',a,b,650),450)
+                        else: factor=sep.outputs[self.alpha_mask_channel.title()]
                 factors=[factor]; count=2
             order = (4,5,1,2,3,6) if count==6 else (5,4,1,2,3) if count==5 and packed_mask else (4,5,1,2,3) if count==5 else (4,1,2,3) if count==4 else tuple(range(1,count+1))
             # Every texture in a layer uses the same UV coordinates.
@@ -2604,7 +2862,7 @@ class CME_OT_vertex_blend(Operator):
                     image=bpy.data.images.load(bpy.path.abspath(path),check_existing=True) if path else bpy.data.images.get(getattr(self,f'image_{i}_5'))
                     if image:
                         if image.colorspace_settings.name!='Non-Color':
-                            image=image.copy(); image.colorspace_settings.name='Non-Color'
+                            image=_cme_image_variant(image, 'Non-Color', cache=image_variants)
                         tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - Height'; tex.image=image; tex.location=(-1900,1700-(i-1)*350)
                         link(layer_uv,tex.inputs['Vector'])
                         gray=n.new('ShaderNodeRGBToBW'); gray.location=(-1600,1700-(i-1)*350); link(tex.outputs['Color'],gray.inputs[0])
@@ -2682,7 +2940,7 @@ class CME_OT_vertex_blend(Operator):
                 image=bpy.data.images.load(bpy.path.abspath(path),check_existing=True) if path else bpy.data.images.get(getattr(self,f'image_{i}_6'))
                 if image is None: continue
                 if image.colorspace_settings.name!='Non-Color':
-                    image=image.copy(); image.colorspace_settings.name='Non-Color'
+                    image=_cme_image_variant(image, 'Non-Color', cache=image_variants)
                 tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - ORM Packed'; tex.image=image
                 tex.location=(-1900+(i-1)*300,-2300)
                 link(layer_uv,tex.inputs['Vector'])
@@ -2738,7 +2996,7 @@ class CME_OT_vertex_blend(Operator):
                     if image:
                         cs='sRGB' if k==0 else 'Non-Color'
                         if image.colorspace_settings.name!=cs:
-                            image=image.copy(); image.colorspace_settings.name=cs
+                            image=_cme_image_variant(image, cs, cache=image_variants)
                         tex.image=image; link(layer_uv,tex.inputs['Vector'])
                         value=tex.outputs['Alpha'] if k==4 and getattr(self,f'opacity_source_{i}')=='ALPHA' else tex.outputs['Color']
                         if k>=2 and getattr(self,f'invert_{i}_{k}'):
@@ -2780,7 +3038,7 @@ class CME_OT_vertex_blend(Operator):
                         values.append(fallback.outputs[0])
                 if k==1:
                     for i in range(1,count+1):
-                        image=_cme_data_image(getattr(self,f'image_{i}_9'),getattr(self,f'path_{i}_9'))
+                        image=_cme_data_image(getattr(self,f'image_{i}_9'),getattr(self,f'path_{i}_9'),cache=image_variants)
                         if image is None: continue
                         detail=n.new('ShaderNodeTexImage'); detail.image=image; detail.label=f'Layer {i} - Detail Normal'; detail.location=(-1800+(i-1)*300,-4800); link(layer_uv,detail.inputs['Vector'])
                         strength=n.new('ShaderNodeValue'); strength.label=f'Layer {i} - Detail Normal Strength'; strength.outputs[0].default_value=getattr(self,f'detail_strength_{i}')
@@ -2817,7 +3075,7 @@ class CME_OT_vertex_blend(Operator):
                 image=bpy.data.images.load(bpy.path.abspath(path),check_existing=True) if path else bpy.data.images.get(getattr(self,f'image_{i}_7'))
                 if image is not None:
                     if image.colorspace_settings.name!='Non-Color':
-                        image=image.copy(); image.colorspace_settings.name='Non-Color'
+                        image=_cme_image_variant(image, 'Non-Color', cache=image_variants)
                     tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - Ambient Occlusion'; tex.image=image
                     tex.location=(-1900+(i-1)*300,-3100)
                     link(layer_uv,tex.inputs['Vector']); ao_sources[i]=tex.outputs['Color']
@@ -2862,7 +3120,7 @@ class CME_OT_vertex_blend(Operator):
                     if image is None:
                         values.append(0.0); continue
                     if image.colorspace_settings.name!='Non-Color':
-                        image=image.copy(); image.colorspace_settings.name='Non-Color'
+                        image=_cme_image_variant(image, 'Non-Color', cache=image_variants)
                     tex=n.new('ShaderNodeTexImage'); tex.label=f'Layer {i} - Displacement'; tex.image=image
                     tex.location=(-1900+(i-1)*300,-3500)
                     link(layer_uv,tex.inputs['Vector'])
@@ -2909,58 +3167,124 @@ class CME_OT_vertex_blend(Operator):
                     link(combine.outputs['Color'],debug.inputs['Color'])
                 else: link(factors[0],debug.inputs['Color'])
                 link(debug.outputs[0],output.inputs['Surface'])
+            metadata={}
+            metadata['cme_vertex_blend_mode']=self.blend_mode; metadata['cme_vertex_blend_attribute']=attr; metadata['cme_vertex_height_lerp']=self.height_lerp
+            metadata['cme_vertex_displacement_scale']=self.displacement_scale
+            metadata['cme_blend_uv_tiling']=list(self.uv_tiling)
+            metadata['cme_blend_uv_offset']=list(self.uv_offset)
+            metadata['cme_blend_uv_rotation']=self.uv_rotation
+            metadata['cme_blend_mask_layout']=self.mask_layout
+            metadata['cme_vertex_two_layer_colors']=True
+            metadata['cme_blend_mask_source']=self.mask_source; metadata['cme_blend_alpha_channel']=self.alpha_mask_channel
+            for i in range(1,7):
+                metadata[f'cme_vertex_detail_strength_{i}']=getattr(self,f'detail_strength_{i}')
+                metadata[f'cme_vertex_opacity_source_{i}']=getattr(self,f'opacity_source_{i}')
+                metadata[f'cme_vertex_opacity_strength_{i}']=getattr(self,f'opacity_strength_{i}')
+                metadata[f'cme_vertex_disp_strength_{i}']=getattr(self,f'disp_strength_{i}')
+                metadata[f'cme_vertex_disp_mid_{i}']=getattr(self,f'disp_mid_{i}')
+                metadata[f'cme_vertex_disp_invert_{i}']=getattr(self,f'disp_invert_{i}')
+                metadata[f'cme_vertex_tint_{i}']=list(getattr(self,f'tint_{i}'))
+                metadata[f'cme_vertex_brightness_{i}']=getattr(self,f'brightness_{i}')
+                metadata[f'cme_vertex_orm_metal_{i}']=getattr(self,f'orm_metal_{i}')
+                metadata[f'cme_vertex_ao_strength_{i}']=getattr(self,f'ao_strength_{i}')
+                for k in (2,3): metadata[f'cme_vertex_offset_{i}_{k}']=getattr(self,f'offset_{i}_{k}')
+                for k in (1,2,3):
+                    metadata[f'cme_vertex_intensity_{i}_{k}']=getattr(self,f'intensity_{i}_{k}')
+                for k in range(2,6):
+                    metadata[f'cme_vertex_invert_{i}_{k}']=getattr(self,f'invert_{i}_{k}')
+            metadata['cme_vertex_height_response']=self.height_response
+            metadata['cme_vertex_height_method']=self.height_method; metadata['cme_vertex_height_invert']=self.height_invert; metadata['cme_vertex_height_debug']=self.height_debug
+            # Keep original graph and material ID until all fallible mesh/metadata work succeeds.
+            for key, value in metadata.items():
+                if key in mat:
+                    old=mat[key]
+                    old_metadata[key]=old.to_list() if hasattr(old,'to_list') else old
+                else: missing_metadata.add(key)
+                mat[key]=value
             if self.assign:
-                if ob.data.users>1: ob.data=ob.data.copy()
+                old_mesh=ob.data
+                slot_index=ob.active_material_index if len(ob.material_slots) else None
+                if slot_index is not None:
+                    old_slot=ob.material_slots[slot_index].material
+                    old_slot_link=ob.material_slots[slot_index].link
+                if old_mesh.users>1:
+                    copied_mesh=old_mesh.copy()
+                    ob.data=copied_mesh
                 if self.mask_source=='VERTEX':
                     colors=ob.data.color_attributes
-                    a=colors.get(attr)
-                    if not a:
-                        a=colors.new(name=attr,type='FLOAT_COLOR',domain='CORNER')
-                        for v in a.data: v.color=(1,1,1,1) if self.blend_mode in {'RGBW','RGBWB'} else (1,0,0,0)
-                    colors.active_color_index = list(colors).index(a)
-                if len(ob.material_slots): ob.material_slots[ob.active_material_index].material=mat
-                else: ob.data.materials.append(mat)
-            # Only replace the old shader after the new graph is fully built.
-            output.is_active_output=True
-            for old in old_nodes: n.remove(old)
-            committed=True
-            mat['cme_vertex_blend_mode']=self.blend_mode; mat['cme_vertex_blend_attribute']=attr; mat['cme_vertex_height_lerp']=self.height_lerp
-            mat['cme_vertex_displacement_scale']=self.displacement_scale
-            mat['cme_blend_uv_tiling']=list(self.uv_tiling)
-            mat['cme_blend_uv_offset']=list(self.uv_offset)
-            mat['cme_blend_uv_rotation']=self.uv_rotation
-            mat['cme_blend_mask_layout']=self.mask_layout
-            mat['cme_blend_mask_source']=self.mask_source; mat['cme_blend_alpha_channel']=self.alpha_mask_channel
-            for i in range(1,7):
-                mat[f'cme_vertex_detail_strength_{i}']=getattr(self,f'detail_strength_{i}')
-                mat[f'cme_vertex_opacity_source_{i}']=getattr(self,f'opacity_source_{i}')
-                mat[f'cme_vertex_opacity_strength_{i}']=getattr(self,f'opacity_strength_{i}')
-                mat[f'cme_vertex_disp_strength_{i}']=getattr(self,f'disp_strength_{i}')
-                mat[f'cme_vertex_disp_mid_{i}']=getattr(self,f'disp_mid_{i}')
-                mat[f'cme_vertex_disp_invert_{i}']=getattr(self,f'disp_invert_{i}')
-                mat[f'cme_vertex_tint_{i}']=list(getattr(self,f'tint_{i}'))
-                mat[f'cme_vertex_brightness_{i}']=getattr(self,f'brightness_{i}')
-                mat[f'cme_vertex_orm_metal_{i}']=getattr(self,f'orm_metal_{i}')
-                mat[f'cme_vertex_ao_strength_{i}']=getattr(self,f'ao_strength_{i}')
-                for k in (2,3): mat[f'cme_vertex_offset_{i}_{k}']=getattr(self,f'offset_{i}_{k}')
-                for k in (1,2,3):
-                    mat[f'cme_vertex_intensity_{i}_{k}']=getattr(self,f'intensity_{i}_{k}')
-                for k in range(2,6):
-                    mat[f'cme_vertex_invert_{i}_{k}']=getattr(self,f'invert_{i}_{k}')
-            mat['cme_vertex_height_response']=self.height_response
-            mat['cme_vertex_height_method']=self.height_method; mat['cme_vertex_height_invert']=self.height_invert; mat['cme_vertex_height_debug']=self.height_debug
+                    old_color_state=(colors.active_color.name if colors.active_color else None,
+                                     colors.active_color_index, colors.render_color_index)
+                    initial=(1,1,1,1) if self.blend_mode in {'RGBW','RGBWB'} else (1,0,0,0)
+                    if self.blend_mode=='ALPHA' and self.alpha_mask_channel!='ALPHA':
+                        initial={'RG':(1,0,0,1),'RB':(1,0,0,1),'GB':(0,1,0,1)}.get(self.alpha_mask_channel,(0,0,0,1))
+                    color, created=_blend_color_attribute(ob.data,attr,initial)
+                    if created: new_color=color.name
+                    colors.active_color=color
+                if slot_index is not None:
+                    slot_touched=True
+                    ob.material_slots[slot_index].material=mat
+                else:
+                    ob.data.materials.append(mat)
+                    appended=True
             mat.name=self.material_name.strip() or mat.name
-            remember(context.scene,mat); invalidate_materials(); _refresh_texture_material(mat)
-            self.existing_material=mat.name
-            self.material_name=mat.name
+            output.is_active_output=True
+            # Commit point: new graph is complete. Old nodes can now be discarded.
+            committed=True
+            cleanup_errors=[]
+            for old in old_nodes:
+                try: n.remove(old)
+                except Exception as exc: cleanup_errors.append(str(exc))
+            if cleanup_errors:
+                self.report({'WARNING'},'Material rebuilt; some old nodes could not be removed: '+ '; '.join(cleanup_errors))
+            try:
+                remember(context.scene,mat); invalidate_materials(); _refresh_texture_material(mat)
+                self.existing_material=mat.name
+                self.material_name=mat.name
+            except Exception as exc:
+                self.report({'WARNING'},'Material applied, but editor refresh failed: '+str(exc))
+            _cleanup_new_unused_images(previous_images)
         except Exception as exc:
-            if not committed:
-                if existing:
+            if committed:
+                self.report({'WARNING'},'Material applied, but cleanup failed: '+str(exc))
+                return {'FINISHED'}
+            failures=[]
+            def attempt(fn):
+                try: fn()
+                except Exception as err: failures.append(str(err))
+            if old_mesh is not None:
+                def restore_mesh():
+                    if copied_mesh is not None:
+                        if ob.data==copied_mesh: ob.data=old_mesh
+                    else:
+                        if appended: ob.data.materials.pop(index=len(ob.data.materials)-1)
+                        if old_color_state is not None:
+                            colors=ob.data.color_attributes
+                            if new_color and colors.get(new_color): colors.remove(colors.get(new_color))
+                            name,active_index,render_index=old_color_state
+                            if name and colors.get(name): colors.active_color=colors.get(name)
+                            else: colors.active_color_index=active_index
+                            colors.render_color_index=render_index
+                    if slot_index is not None and (slot_touched or copied_mesh is not None):
+                        slot=ob.material_slots[slot_index]
+                        slot.link=old_slot_link; slot.material=old_slot
+                    if copied_mesh is not None and not copied_mesh.users:
+                        bpy.data.meshes.remove(copied_mesh)
+                attempt(restore_mesh)
+            if existing and mat is not None:
+                if n is not None:
                     for fresh in list(n):
-                        if fresh.as_pointer() not in old_ids: n.remove(fresh)
-                    if old_output: old_output.is_active_output=True
-                elif mat.users == 0: bpy.data.materials.remove(mat)
-            self.report({'ERROR'},str(exc)); return {'CANCELLED'}
+                        if fresh.as_pointer() not in old_ids: attempt(lambda fresh=fresh: n.remove(fresh))
+                    if old_output: attempt(lambda: setattr(old_output,'is_active_output',True))
+                    attempt(lambda: setattr(n,'active',old_active))
+                for key,value in old_metadata.items(): attempt(lambda key=key,value=value: mat.__setitem__(key,value))
+                for key in missing_metadata:
+                    if key in mat: attempt(lambda key=key: mat.__delitem__(key))
+                if old_name is not None: attempt(lambda: setattr(mat,'name',old_name))
+            elif mat is not None and not mat.users:
+                attempt(lambda: bpy.data.materials.remove(mat))
+            attempt(lambda: _cleanup_new_unused_images(previous_images))
+            self.report({'ERROR'},str(exc)+ ('; rollback incomplete: '+ '; '.join(failures) if failures else ''))
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 class CME_OT_vertex_blend_apply_top(Operator):
@@ -3280,11 +3604,57 @@ def _draw_available_prop(layout, owner, names, label):
     return False
 
 
-def _cme_data_image(name, path=''):
+def _cme_image_variant(image, colorspace=None, alpha_mode=None, cache=None):
+    if image is None:
+        return None
+    if ((colorspace is None or image.colorspace_settings.name == colorspace)
+            and (alpha_mode is None or image.alpha_mode == alpha_mode)):
+        return image
+    key = (image.session_uid, colorspace or image.colorspace_settings.name,
+           alpha_mode or image.alpha_mode)
+    if cache is not None and key in cache:
+        return cache[key]
+    result = image.copy()
+    try:
+        if colorspace is not None: result.colorspace_settings.name = colorspace
+        if alpha_mode is not None: result.alpha_mode = alpha_mode
+    except Exception:
+        if not result.users: bpy.data.images.remove(result)
+        raise
+    if cache is not None: cache[key] = result
+    return result
+
+
+def _cleanup_new_unused_images(previous):
+    # Only IDs created during this synchronous operation; never purge user images.
+    for image in list(bpy.data.images):
+        if image.session_uid not in previous and not image.users and not image.use_fake_user:
+            try: bpy.data.images.remove(image)
+            except (ReferenceError, RuntimeError): pass
+
+
+def _blend_color_attribute(mesh, name, initial):
+    from array import array
+    colors = mesh.color_attributes
+    attr = colors.get(name)
+    if attr is not None:
+        return attr, False
+    if mesh.attributes.get(name) is not None:
+        raise ValueError(f'Attribute {name!r} exists but is not a color attribute')
+    attr = colors.new(name=name, type='FLOAT_COLOR', domain='CORNER')
+    try:
+        if attr.name != name:
+            raise ValueError(f'Blender renamed the color attribute to {attr.name!r}')
+        attr.data.foreach_set('color', array('f', initial) * len(attr.data))
+    except Exception:
+        colors.remove(attr)
+        raise
+    return attr, True
+
+
+def _cme_data_image(name, path='', cache=None):
     image=bpy.data.images.load(bpy.path.abspath(path.strip()),check_existing=True) if path.strip() else bpy.data.images.get(name)
-    if image and image.colorspace_settings.name!='Non-Color':
-        image=image.copy(); image.colorspace_settings.name='Non-Color'
-    return image
+    return _cme_image_variant(image, 'Non-Color', cache=cache)
 
 
 def _cme_detail_mix(tree, base, detail, strength, label):
@@ -4045,6 +4415,7 @@ class CME_OT_refresh_previews(Operator):
         return {'FINISHED'}
 
 def draw_editor(layout, context):
+    layout.operator('cme.open_baking', text='Baking', icon='SHADING_RENDERED')
     scene = context.scene
     mats = filtered(scene)
     page = min(scene.cme_page,max(0,(len(mats)-1)//page_size(scene)))
@@ -4071,7 +4442,7 @@ def draw_editor(layout, context):
     if scene.cme_auto_select_users and context.mode != 'OBJECT':
         layout.label(text='Auto Select Users requires Object Mode', icon='INFO')
     row = layout.row(align=True)
-    row.operator('cme.grid_single_key', text='Open Clickable Material Grid', icon='MATERIAL')
+    row.operator('cme.open_material_grid', text='Open Clickable Material Grid', icon='MATERIAL')
     row.operator('cme.assign_grid_shortcut', text='', icon='KEYINGSET')
     layout.operator('cme.detach_grid', icon='WINDOW')
     r = layout.row(align=True); action(r,'ALL','Select All'); action(r,'NONE','Deselect All')
@@ -4161,7 +4532,7 @@ class CME_PT_shader(Panel):
     bl_region_type = 'UI'
     bl_category = 'Materials'
     @classmethod
-    def poll(cls, context): return context.space_data.tree_type == 'ShaderNodeTree'
+    def poll(cls, context): return getattr(context.space_data, 'tree_type', None) == 'ShaderNodeTree'
     def draw(self, context): draw_editor(self.layout, context)
 
 class CME_OT_batch(Operator):
@@ -4418,6 +4789,58 @@ def _find_live_area(window_key, screen_key, area_key, region_key, area_type=None
     return None
 
 
+# Detached node-editor grids route viewport-only actions to their source view.
+_detached_viewports = {}
+
+def _grid_target_viewport(grid):
+    if grid.area_type == 'VIEW_3D':
+        return grid.live_context()
+    saved = _detached_viewports.get(grid.window_key)
+    if saved:
+        live = _find_live_area(*saved, area_type='VIEW_3D')
+        if live and live[1].scene == grid.scene:
+            return live
+    # Workspace or area may have changed: choose a same-scene 3D view.
+    candidates = []
+    for win in grid.wm.windows:
+        if win.scene != grid.scene or win.screen is None:
+            continue
+        for area in win.screen.areas:
+            if area.type != 'VIEW_3D': continue
+            region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+            if region:
+                priority = (win.as_pointer() == (saved[0] if saved else grid.window_key), area.width * area.height)
+                candidates.append((priority, (grid.wm, win, area, region)))
+    if candidates:
+        return max(candidates, key=lambda x:x[0])[1]
+    return None
+
+
+def _grid_viewport_action(grid, context, action):
+    target = _grid_target_viewport(grid)
+    if not target:
+        context.window_manager.popup_menu(lambda menu, ctx: menu.layout.label(text='Open a 3D viewport in this scene'), title='Compact Material Editor', icon='INFO')
+        return
+    wm, win, area, region = target
+    from . import bake_ao
+    message = ''
+    with context.temp_override(window=win, area=area, region=region):
+        if action == 'BAKE':
+            if bpy.ops.cme.open_baking.poll(): bpy.ops.cme.open_baking('EXEC_DEFAULT')
+        elif action == 'VERTEX_PREVIEW':
+            message = bake_ao.toggle_viewport_preview(context, area, grid)
+        elif action == 'FACE_ORIENTATION':
+            overlay = area.spaces.active.overlay
+            overlay.show_face_orientation = not (overlay.show_face_orientation and overlay.show_overlays)
+            if overlay.show_face_orientation: overlay.show_overlays = True
+        elif action == 'BACKFACE_CULLING':
+            if bpy.ops.cme.scene_backface_culling.poll(): bpy.ops.cme.scene_backface_culling('EXEC_DEFAULT')
+        area.tag_redraw()
+    if message:
+        context.window_manager.popup_menu(lambda menu, ctx: menu.layout.label(text=message), title='Vertex Color Preview', icon='INFO')
+    grid.redraw()
+
+
 class _GridRuntime:
     # Plain Python state: never retain an RNA Operator in a global registry.
     def __init__(self, context):
@@ -4434,6 +4857,8 @@ class _GridRuntime:
         self.wm = context.window_manager
         self.timer = None
         self.scene = context.scene
+        self.scene_name = self.scene.name_full
+        self.history_suspended = False
         self.space_class = bpy.types.SpaceView3D if self.area.type == 'VIEW_3D' else bpy.types.SpaceNodeEditor
         self.region = next((r for r in self.area.regions if r.type == 'WINDOW'), None)
         if not self.region: raise RuntimeError('No viewport region')
@@ -4562,8 +4987,34 @@ class _GridRuntime:
         self.timer = self.wm.event_timer_add(0.10, window=self.window)
         self.redraw()
 
+    def history_prepare(self):
+        self.history_suspended = True
+        self.scene = self.area = self.region = self.window = self.wm = None
+        self.cache.clear(); self.retry.clear(); self.requested.clear(); self.fallback.clear()
+        self.preview_queue.clear(); self.preview_signatures.clear(); self.dirty_previews.clear()
+        self.native_stamps.clear(); self.manual_previews.clear(); self.hit.clear()
+        for name in ('drag_origin','resize_origin','quick_pressed','face_pressed','slot_press',
+                     'drop_cursor','drop_texture','last_click','pending_slot_rename','object_selection_key',
+                     'slot_state','hover_name','pick_bounds','assign_bounds','custom_material','live_slot_signature'):
+            setattr(self,name,None)
+        self.assign_pressed = self.drop_drag = self.eyedropper = self.hover_visible = False
+        self.preview_size_bounds.clear(); self.quick_bounds.clear(); self.face_bounds.clear(); self.tool_bounds.clear()
+        self.live_slot_bounds = {}
+        self.live_slot_object = self.live_slot_panel = self.custom_panel = self.custom_button = None
+        self.bounds = (0,0,0,0)
+        self.first_draw = self.pending = True
+        self.last_object_sync = self.last_slot_check = self.last_scan = 0.0
+
+    def history_resume(self):
+        live = self.live_context()
+        if live is None or live[1].scene.name_full != self.scene_name:
+            self.close(); return
+        self.wm, self.window, self.area, self.region = live
+        self.scene = self.window.scene
+        self.history_suspended = False
+
     def safe_draw(self):
-        if self.closed or self.handle is None: return
+        if self.closed or self.handle is None or self.history_suspended: return
         live = self.live_context()
         if live is None: return  # modal cleanup occurs outside the draw callback
         ctx = bpy.context
@@ -4580,6 +5031,8 @@ class _GridRuntime:
     def close(self, redraw=False):
         if self.closed: return
         self.closed = True
+        from . import bake_ao
+        bake_ao.restore_viewport_preview(owner=self)
         handle, self.handle = self.handle, None
         timer, self.timer = self.timer, None
         if self in _grid_instances: _grid_instances.remove(self)
@@ -4609,6 +5062,7 @@ class _GridRuntime:
 
     def modal(self, context, event):
         if self.closed or self.handle is None: return {'CANCELLED'}
+        if self.history_suspended: return {'PASS_THROUGH'}
         live = self.live_context()
         if live is None or getattr(self, 'draw_failed', False):
             self.close(); return {'CANCELLED'}
@@ -4797,7 +5251,7 @@ class _GridRuntime:
                 x,y = event.mouse_x-self.region.x,event.mouse_y-self.region.y
                 bounds = self.quick_bounds.get(key)
                 mat = bpy.data.materials.get(name)
-                if context.area == self.area and bounds and bounds[0]<=x<=bounds[2] and bounds[1]<=y<=bounds[3] and mat and material(self.scene)==mat and (mat.is_editable or key in {'PIN','DELETE','HIDE_GRID'}):
+                if context.area == self.area and bounds and bounds[0]<=x<=bounds[2] and bounds[1]<=y<=bounds[3] and mat and material(self.scene)==mat and (mat.is_editable or key in {'PIN','DELETE','HIDE_GRID','VERTEX_PREVIEW','BACKFACE_CULLING','FACE_ORIENTATION'}):
                     with context.temp_override(window=self.window, area=self.area, region=self.region):
                         if key == 'PIN':
                             bpy.ops.cme.action('EXEC_DEFAULT', action='PIN')
@@ -4817,10 +5271,8 @@ class _GridRuntime:
                             elif key == 'AO_REMOVE': bpy.ops.cme.remove_ao('EXEC_DEFAULT',material_name=name)
                             elif key == 'AO_OPEN': bpy.ops.cme.browse_channel_image('EXEC_DEFAULT',material_name=name,channel='AO')
                             elif key in {'AO_IMAGE', 'AO_IMAGE_LABEL'}: bpy.ops.cme.choose_channel_image('INVOKE_DEFAULT',material_name=name,channel='AO')
-                        elif key == 'BACKFACE_CULLING':
-                            if hasattr(mat, 'use_backface_culling'):
-                                mat.use_backface_culling = not mat.use_backface_culling
-                                mat.update_tag()
+                        elif key in {'VERTEX_PREVIEW','FACE_ORIENTATION','BACKFACE_CULLING'}:
+                            _grid_viewport_action(self, context, key)
                         elif key in {'VIEWPORT','COLOR','SURFACE_SETTINGS','GROUP_INPUTS'}:
                             bpy.ops.cme.quick_color('INVOKE_DEFAULT', material_name=name, channel=key)
                         else:
@@ -4891,6 +5343,13 @@ class _GridRuntime:
                     auto_select_users(context)
                 self.redraw(); return {'RUNNING_MODAL'}
         if event.type == 'RIGHTMOUSE' and event.value == 'PRESS' and inside:
+            if not self.minimized:
+                for target in ('UV', 'SHADER', 'BAKE'):
+                    bounds = self.preview_size_bounds.get(target)
+                    if bounds and bounds[0] <= x < bounds[2] and bounds[1] <= y <= bounds[3]:
+                        with context.temp_override(window=self.window, area=self.area, region=self.region):
+                            bpy.ops.cme.assign_editor_shortcut('INVOKE_DEFAULT', target=target)
+                        return {'RUNNING_MODAL'}
             for x1,y1,x2,y2,name in self.hit:
                 if x1 <= x <= x2 and y1 <= y <= y2:
                     mat = bpy.data.materials.get(name)
@@ -4977,7 +5436,7 @@ class _GridRuntime:
                 for key, bounds in self.quick_bounds.items():
                     if bounds[0]<=x<=bounds[2] and bounds[1]<=y<=bounds[3]:
                         mat = material(self.scene)
-                        if mat and (mat.is_editable or key in {'PIN','DELETE','HIDE_GRID'}) and event.value == 'PRESS':
+                        if mat and (mat.is_editable or key in {'PIN','DELETE','HIDE_GRID','VERTEX_PREVIEW','BACKFACE_CULLING','FACE_ORIENTATION'}) and event.value == 'PRESS':
                             self.quick_pressed = (key, mat.name)
                         self.last_click = None
                         return {'RUNNING_MODAL'}
@@ -4996,6 +5455,8 @@ class _GridRuntime:
                                             self.scene.cme_page = visible.index(primary)//max(1,self.capacity)
                                         self.object_selection_key = _object_selection_snapshot(context)[0]
                                 self.eyedropper = not self.eyedropper
+                        elif key == 'AUTO_SELECT_USERS':
+                            self.scene.cme_auto_select_users = not self.scene.cme_auto_select_users
                         elif key == 'OVERRIDE': bpy.ops.cme.override_material()
                         elif key == 'SELECT_USERS':
                             if event.value == 'PRESS' and material(self.scene) and context.mode == 'OBJECT':
@@ -5027,6 +5488,7 @@ class _GridRuntime:
                 self.close(redraw=not self.detached)
                 if self.detached:
                     _detached_windows.discard(self.window_key)
+                    _detached_viewports.pop(self.window_key, None)
                     try: bpy.ops.wm.window_close('EXEC_DEFAULT')
                     except RuntimeError: pass
                 return {'FINISHED'}
@@ -5043,12 +5505,10 @@ class _GridRuntime:
                     if bounds[0] <= x < bounds[2] and bounds[1] <= y <= bounds[3]:
                         if event.value == 'PRESS':
                             if delta == 'SHADER':
-                                ob = context.view_layer.objects.active
-                                mat = material(self.scene) or (ob.active_material if ob else None)
-                                try:
-                                    _open_shader_window(context, mat)
-                                except (RuntimeError, ReferenceError, AttributeError, TypeError, ValueError) as exc:
-                                    print('Compact Material Editor: Shader window:', exc)
+                                bpy.ops.cme.open_shader_window('EXEC_DEFAULT')
+                                return {'RUNNING_MODAL'}
+                            elif delta == 'BAKE':
+                                _grid_viewport_action(self, context, 'BAKE')
                                 return {'RUNNING_MODAL'}
                             elif delta == 'UV':
                                 bpy.ops.cme.open_uv_window('EXEC_DEFAULT')
@@ -5135,6 +5595,7 @@ class _GridRuntime:
         self.face_bounds = {}
         edit_faces = bpy.context.mode == 'EDIT_MESH'
         object_controls = bpy.context.mode == 'OBJECT'
+        bottom_inset = 18
         extra_footer = (26 if edit_faces else 0) + 52
         self.quick_bounds = {}
         active = material(self.scene)
@@ -5143,9 +5604,9 @@ class _GridRuntime:
         # Reserve a compact live slot list below Quick Edit. Keep room for
         # at least one preview row; long lists use a separate scroll offset.
         header_extra = 30 if not self.detached else 0
-        quick_target = 348 if h >= 120 + extra_footer + 348 + header_extra else 300
-        if h < 120 + extra_footer + quick_target + header_extra: quick_target = 0
-        remaining = h - (120 + extra_footer + quick_target + header_extra)
+        quick_target = 348 if h >= 120 + bottom_inset + extra_footer + 348 + header_extra else 300
+        if h < 120 + bottom_inset + extra_footer + quick_target + header_extra: quick_target = 0
+        remaining = h - (120 + bottom_inset + extra_footer + quick_target + header_extra)
         prop_height = 56 if remaining >= 156 else 28 if remaining >= 28 else 0
         slot_budget = remaining - prop_height
         slot_count = len(bpy.context.object.material_slots) if bpy.context.object else 0
@@ -5159,11 +5620,11 @@ class _GridRuntime:
         self.custom_button = None
         self.pending = False
         self.preview_queue = []
-        if w < 100 or h < 120 + extra_footer:
+        if w < 100 or h < 120 + bottom_inset + extra_footer:
             self.bounds = (0,0,0,0)
             return
         grid_w = max(64, w-24)
-        grid_h = max(64, h-56-header_extra-extra_footer-quick_height-slot_height-prop_height)
+        grid_h = max(64, h-56-header_extra-bottom_inset-extra_footer-quick_height-slot_height-prop_height)
         preferred_tile = max(64, min(int(self.scene.cme_preview_size*22+28), grid_h))
         responsive = bool(self.manual_size or self.detached)
         if responsive:
@@ -5189,7 +5650,7 @@ class _GridRuntime:
         # Keep the entire palette visible, including unused slots.
         draw_rows = rows
         draw_cols = cols
-        width=max(draw_cols*tile+16, min(330,w-8)); height=draw_rows*row_height+56+header_extra+extra_footer+quick_height+slot_height+prop_height
+        width=max(draw_cols*tile+16, min(330,w-8)); height=draw_rows*row_height+56+header_extra+bottom_inset+extra_footer+quick_height+slot_height+prop_height
         if self.manual_size and not self.detached:
             # Match the dimensions used by the resize calculation. Otherwise
             # row-count changes alter the rendered height and shift the header.
@@ -5208,6 +5669,9 @@ class _GridRuntime:
             height = 32
             left,bottom = (4,max(4,h-36)) if self.detached else _grid_position(w,h,width,height,self.position)
         self.bounds=(left,bottom,left+width,bottom+height)
+        content_left = left + 18
+        content_right = left + width - 18
+        content_width = content_right - content_left
         self.header_extra = header_extra if not self.minimized else 0
         # POST_PIXEL overlays must not inherit scene depth testing.
         previous_depth = gpu.state.depth_test_get()
@@ -5240,9 +5704,9 @@ class _GridRuntime:
                             ('REFRESH','↻',28,False),
                             ('DELAY','Delay' if width >= 400 else 'D',45 if width >= 400 else 24,self.scene.cme_delayed_preview),
                             (1,'+',28,False),(-1,'−',28,False),
-                            ('LAYOUT',f'R{rows} C{cols}' if width >= 460 else 'RC',70 if width >= 460 else 28,False),('SHADER','',32,False),('UV','UV',32,False),('TEXT_TILES','≡',30,names_only)]
+                            ('LAYOUT',f'R{rows} C{cols}' if width >= 460 else 'RC',70 if width >= 460 else 28,False),('SHADER','',32,False),('UV','UV',32,False),('BAKE','',32,False),('TEXT_TILES','',32,names_only)]
                 if width < 440:
-                    controls = [(k, ('P' if k=='PROJECT' else 'S' if k=='SCENE' else 'RC' if k=='LAYOUT' else label), min(bw,22), on) for k,label,bw,on in controls]
+                    controls = [(k, ('P' if k=='PROJECT' else 'S' if k=='SCENE' else 'RC' if k=='LAYOUT' else label), min(bw, max(18, int((width-90)/len(controls)))), on) for k,label,bw,on in controls]
                 for key,label,bw,on in controls:
                     bx=end_x-bw
                     enabled = not ((key == -1 and self.scene.cme_preview_size <= 2) or (key == 1 and self.scene.cme_preview_size >= 10))
@@ -5250,7 +5714,37 @@ class _GridRuntime:
                     rect(bx,by,bw,28,tint)
                     size=16 if key in {'REFRESH',1,-1} else 11
                     blf.size(0,size)
-                    if key == 'SHADER':
+                    if key == 'BAKE':
+                        # Oven silhouette fitted to the actual button width.
+                        ink = (.94,.76,.35,1)
+                        cx, cy = bx+bw/2, by+14
+                        scale = min(1.0, (bw-4)/18)
+                        def oven_rect(x,y,w,h,color):
+                            rect(cx+x*scale,cy+y*scale,w*scale,h*scale,color)
+                        oven_rect(-9,-7,18,16,ink)
+                        oven_rect(-8,3,16,1,tint)
+                        oven_rect(-6,-5,12,6,tint)
+                        oven_rect(-6,1.8,12,1,tint)
+                        oven_rect(-7,-8.5,2,1.5,ink)
+                        oven_rect(5,-8.5,2,1.5,ink)
+                        for dx in (-5,-1,3):
+                            oven_rect(dx,5.2,2,2,tint)
+                        # Reflections on the oven glass, drawn as two slanted quads.
+                        sh = self.shaders['color']
+                        for dx in (-3,1):
+                            pts = [(cx+(dx+u)*scale,cy+v*scale)
+                                   for u,v in ((0,-4),(1.2,-4),(3.2,-1),(2,-1))]
+                            batch = batch_for_shader(sh,'TRI_FAN',{'pos':pts})
+                            sh.bind(); sh.uniform_float('color',ink); batch.draw(sh)
+                    elif key == 'TEXT_TILES':
+                        # High-contrast bullets and bars, centered at every width.
+                        ink = (.93,.94,.96,1)
+                        icon_w = min(18, bw-4)
+                        ix = bx+(bw-icon_w)/2
+                        for yy in (by+18, by+13, by+8):
+                            rect(ix, yy, 2.4, 2.4, ink)
+                            rect(ix+4.5, yy, icon_w-4.5, 2.4, ink)
+                    elif key == 'SHADER':
                         # Material/Shader Editor sphere glyph, matching the native editor icon.
                         from math import sin, cos, pi
                         ink = (.90,.92,.95,1)
@@ -5260,10 +5754,11 @@ class _GridRuntime:
                             batch = batch_for_shader(sh,'TRI_FAN',{'pos':pts})
                             sh.bind(); sh.uniform_float('color',color); batch.draw(sh)
                         cx,cy = bx+bw/2,by+14
-                        disc(cx,cy,9,ink)
-                        disc(cx,cy,7.7,tint)
-                        disc(cx-3,cy+3,1.9,ink)
-                        disc(cx-0.4,cy+4.5,0.9,ink)
+                        scale = min(1.0,(bw-4)/18)
+                        disc(cx,cy,9*scale,ink)
+                        disc(cx,cy,7.7*scale,tint)
+                        disc(cx-3*scale,cy+3*scale,1.9*scale,ink)
+                        disc(cx-0.4*scale,cy+4.5*scale,0.9*scale,ink)
                     else:
                         text(bx+max(2,(bw-blf.dimensions(0,label)[0])/2),by+8,label,size)
                     self.preview_size_bounds[key]=(bx,by,end_x,by+28)
@@ -5281,15 +5776,18 @@ class _GridRuntime:
             rect(left+width-64,header_top-32,32,32,(.20,.22,.25,1))
             text(left+width-54,header_top-22,'+' if self.minimized else '−',18)
             if self.minimized: return
+            # Reserve the same content inset at the bottom as on both sides.
+            bottom += bottom_inset
+            height -= bottom_inset
             if prop_height:
                 py = bottom
                 rect(left+4,py+3,width-8,prop_height-6,(24/255,24/255,24/255,1))
                 keys = _material_custom_keys(active)
                 self.custom_panel = (left,py,left+width,py+prop_height)
                 title = 'Custom Properties' + (f' ({len(keys)})' if active else '')
-                rect(left+8,py+prop_height-25,width-26,21,(.29,.24,.40,1))
-                text(left+12,py+prop_height-19,title+'  |  Edit / Add / Remove',12)
-                if active: self.custom_button = (left+8,py+prop_height-25,left+width-18,py+prop_height-4)
+                rect(content_left,py+prop_height-25,content_width,21,(.29,.24,.40,1))
+                text(content_left+4,py+prop_height-19,title+'  |  Edit / Add / Remove',12)
+                if active: self.custom_button = (content_left,py+prop_height-25,content_right,py+prop_height-4)
                 if prop_height > 28:
                     offset = getattr(self,'custom_offset',0)
                     sig = active.as_pointer() if active else None
@@ -5303,9 +5801,9 @@ class _GridRuntime:
                         value = str(active[k])
                         label = k+'  :  '+value[:120]
                         blf.size(0,12)
-                        while len(label)>1 and blf.dimensions(0,label)[0]>width-28: label=label[:-1]
-                        text(left+12,y+5,label,12)
-                    if not keys: text(left+12,py+prop_height-43,'No custom properties' if active else 'Select a material',12)
+                        while len(label)>1 and blf.dimensions(0,label)[0]>content_width-8: label=label[:-1]
+                        text(content_left+4,y+5,label,12)
+                    if not keys: text(content_left+4,py+prop_height-43,'No custom properties' if active else 'Select a material',12)
                 bottom += prop_height
                 height -= prop_height
             if slot_height:
@@ -5323,10 +5821,10 @@ class _GridRuntime:
                 count = len(ob.material_slots) if ob else 0
                 title = 'Material Slots' + (f' | {ob.name} ({count})' if ob else ' | Select an object')
                 blf.size(0,12)
-                while len(title)>1 and blf.dimensions(0,title)[0]>width-110: title=title[:-1]
-                text(left+9,sy+slot_height-17,title,12)
+                while len(title)>1 and blf.dimensions(0,title)[0]>content_width-90: title=title[:-1]
+                text(content_left+1,sy+slot_height-17,title,12)
                 if ob and ob.active_material and ob.active_material.is_editable:
-                    slot_button('RENAME',left+width-83,sy+slot_height-23,72,'Rename')
+                    slot_button('RENAME',content_right-72,sy+slot_height-23,72,'Rename')
                 nrows = max(1,(slot_height-53)//24)
                 offset = getattr(self,'live_slot_offset',0)
                 idx = ob.active_material_index if ob else 0
@@ -5340,17 +5838,17 @@ class _GridRuntime:
                     sm = ob.material_slots[i].material
                     label = f'{i+1}. ' + (sm.name if sm else 'Empty Slot')
                     if sm and sm == active: label += '  *'
-                    slot_button(('ROW',i),left+8,sy+slot_height-43-(i-offset)*24,width-38,label,on=i==idx)
-                if not count: text(left+9,sy+35,'No material slots',12)
+                    slot_button(('ROW',i),content_left,sy+slot_height-43-(i-offset)*24,content_width-(24 if count>nrows else 0),label,on=i==idx)
+                if not count: text(content_left+1,sy+35,'No material slots',12)
                 if count>nrows:
-                    slot_button('UP',left+width-26,sy+slot_height-43,20,'^',enabled=offset>0)
-                    slot_button('DOWN',left+width-26,sy+slot_height-67,20,'v',enabled=offset+nrows<count)
+                    slot_button('UP',content_right-20,sy+slot_height-43,20,'^',enabled=offset>0)
+                    slot_button('DOWN',content_right-20,sy+slot_height-67,20,'v',enabled=offset+nrows<count)
                 can_edit = bpy.ops.cme.edit_material_slot.poll()
-                slot_button('ADD',left+8,sy+6,30,'+',enabled=can_edit)
-                slot_button('REMOVE',left+42,sy+6,30,'-',enabled=can_edit and count>0)
+                slot_button('ADD',content_left,sy+6,30,'+',enabled=can_edit)
+                slot_button('REMOVE',content_left+34,sy+6,30,'-',enabled=can_edit and count>0)
                 clear_w = min(110,max(70,(width-98)//3))
-                slot_button('CLEAR',left+76,sy+6,clear_w,'Clear All Slots',enabled=can_edit and count>0)
-                slot_button('ASSIGN',left+80+clear_w,sy+6,width-102-clear_w,'Assign to Selected Slot',enabled=bpy.ops.cme.assign_grid_slot.poll())
+                slot_button('CLEAR',content_left+68,sy+6,clear_w,'Clear All Slots',enabled=can_edit and count>0)
+                slot_button('ASSIGN',content_left+72+clear_w,sy+6,content_right-(content_left+72+clear_w),'Assign to Selected Slot',enabled=bpy.ops.cme.assign_grid_slot.poll())
                 bottom += slot_height
                 height -= slot_height
             if quick_height:
@@ -5387,19 +5885,19 @@ class _GridRuntime:
                     node = principled(active)
                     surface_groups = _surface_groups(active)
                     group_button_width = min(210, max(100, width//2)) if surface_groups else 0
-                    text(left+9,qy+257+quick_shift,fit_label('QUICK EDIT  ·  '+active.name,width-22-group_button_width),12)
+                    text(content_left+1,qy+257+quick_shift,fit_label('QUICK EDIT  ·  '+active.name,content_width-8-group_button_width),12)
                     if group_button_width:
-                        quick_button('GROUP_INPUTS',left+width-group_button_width-12,qy+252+quick_shift,group_button_width,'Custom Shader Parameters',tint=(.25,.36,.52,1),enabled=editable)
+                        quick_button('GROUP_INPUTS',content_right-group_button_width,qy+252+quick_shift,group_button_width,'Custom Shader Parameters',tint=(.25,.36,.52,1),enabled=editable)
                     sock = _editable_channel_socket(active, 'Base Color') if node else None
-                    half = (width-22)//2
+                    half = (content_width-4)//2
                     channel_tints = {'Base Color':(.32,.33,.36,1), 'Normal':(.20,.33,.56,1), 'Roughness':(.43,.34,.17,1), 'Metallic':(.32,.36,.45,1), 'Alpha':(.35,.25,.49,1), 'Emission Color':(.48,.27,.15,1), 'Ambient Occlusion':(.39,.30,.17,1), 'ORM Packed':(.20,.40,.30,1), 'Displacement':(.25,.39,.43,1), 'Subsurface Weight':(.47,.25,.34,1)}
                     def swatch(key, x, label, value, enabled):
                         swatch_tint = (.22,.22,.22,1) if key=='VIEWPORT' else channel_tints.get('Base Color', (.20,.22,.25,1))
-                        quick_button(key,x,qy+224+quick_shift,half,label,tint=swatch_tint,enabled=enabled)
+                        quick_button(key,x,qy+224+quick_shift,content_right-x if key=='COLOR' else half,label,tint=swatch_tint,enabled=enabled)
                         if value is not None and half>=85:
                             rgb=tuple(max(0.,min(1.,float(v)))**(1/2.2) for v in value[:3])
-                            rect(x+half-29,qy+227+quick_shift,25,15,(*rgb,1))
-                    swatch('VIEWPORT',left+8,'Viewport Color',active.diffuse_color,editable)
+                            rect((content_right if key=='COLOR' else x+half)-29,qy+227+quick_shift,25,15,(*rgb,1))
+                    swatch('VIEWPORT',content_left,'Viewport Color',active.diffuse_color,editable)
                     groups = surface_groups
                     group_channels = {}
                     for group in groups:
@@ -5408,9 +5906,9 @@ class _GridRuntime:
                     tint_node = _texture_adjust_node(sock, 'Base Color')
                     if group_channels.get('Base Color'):
                         colors = [inp for inp in group_channels['Base Color'] if inp.type == 'RGBA' and not inp.is_linked and not getattr(inp,'hide_value',False)]
-                        swatch('COLOR',left+12+half,'Base Color · Group',colors[0].default_value if colors else None,editable)
+                        swatch('COLOR',content_left+4+half,'Base Color · Group',colors[0].default_value if colors else None,editable)
                     else:
-                        swatch('COLOR',left+12+half,'Base Color' if sock and not sock.is_linked else 'Diffuse Tint' if sock else 'No BSDF',sock.default_value if sock and not sock.is_linked else tint_node.inputs[2].default_value if tint_node else (1,1,1,1) if sock else None,editable and sock is not None)
+                        swatch('COLOR',content_left+4+half,'Base Color' if sock and not sock.is_linked else 'Diffuse Tint' if sock else 'No BSDF',sock.default_value if sock and not sock.is_linked else tint_node.inputs[2].default_value if tint_node else (1,1,1,1) if sock else None,editable and sock is not None)
                     expanded = quick_shift >= 72
                     row_shift = 72 if expanded else 24
                     channels = [(channel, offset + row_shift) for channel, offset in [('Base Color',198),('Normal',174),('Roughness',150),('Metallic',126),('Alpha',102),('Emission Color',78)]]
@@ -5421,7 +5919,7 @@ class _GridRuntime:
                         sock = _editable_channel_socket(active, channel) if node else None
                         is_orm = bool(sock and channel in {'Roughness','Metallic'} and _socket_uses_managed_texture(sock, 'ORM'))
                         images = _channel_images(sock) if sock and sock.is_linked and not is_orm else []
-                        avail = width-36
+                        avail = content_width
                         value_w = min(176,max(88,avail//3))
                         open_w = 42 if avail>=185 else 27
                         remove_w = 22
@@ -5452,28 +5950,30 @@ class _GridRuntime:
                             label = 'Emission' + (f' {strength.default_value:.2f}' if strength and not strength.is_linked else '')
                         if group_channels.get(channel):
                             label = channel if channel != 'Emission Color' else 'Emission'
-                        quick_button('VALUE:'+channel,left+8,y,value_w,label,tint=channel_tints.get(channel, (.20,.22,.25,1)),enabled=editable and sock is not None)
+                        quick_button('VALUE:'+channel,content_left,y,value_w,label,tint=channel_tints.get(channel, (.20,.22,.25,1)),enabled=editable and sock is not None)
                         if groups and channel != 'Displacement' and (group_channels.get(channel) or not node):
                             matches = group_channels.get(channel, ())
                             if matches:
-                                quick_button('VALUE:'+channel,left+8,y,value_w,label,tint=channel_tints.get(channel, (.20,.22,.25,1)),enabled=editable)
-                                quick_button('VALUE:'+channel,left+12+value_w,y,label_w+open_w+remove_w+8, ' / '.join(inp.name for inp in matches),enabled=editable)
+                                quick_button('VALUE:'+channel,content_left,y,value_w,label,tint=channel_tints.get(channel, (.20,.22,.25,1)),enabled=editable)
+                                quick_button('VALUE:'+channel,content_left+4+value_w,y,label_w+open_w+remove_w+8, ' / '.join(inp.name for inp in matches),enabled=editable)
                                 # One bound per key: cover both label and input area.
-                                if editable: self.quick_bounds['VALUE:'+channel]=(left+8,y,left+12+value_w+label_w+open_w+remove_w+8,y+21)
+                                if editable: self.quick_bounds['VALUE:'+channel]=(content_left,y,content_left+4+value_w+label_w+open_w+remove_w+8,y+21)
+                            else:
+                                quick_button('UNAVAILABLE:'+channel,content_left+4+value_w,y,content_right-(content_left+4+value_w),'Not exposed',enabled=False)
                             continue
                         image_label = 'ORM Packed · use channel label to adjust' if is_orm else images[0].image.name if len(images)==1 and images[0].image else 'Choose Image' if not sock or not sock.is_linked or len(images)==1 else 'Linked textures'
-                        quick_button('IMAGE:'+channel,left+12+value_w,y,label_w,image_label,enabled=editable and sock is not None and not is_orm and (not sock.is_linked or len(images)==1))
-                        quick_button('OPEN:'+channel,left+16+value_w+label_w,y,open_w,'Open',enabled=editable and sock is not None and not is_orm and (not sock.is_linked or len(images)==1))
-                        quick_button('REMOVE:'+channel,left+20+value_w+label_w+open_w,y,remove_w,'X',enabled=editable and bool(sock and sock.is_linked))
+                        quick_button('IMAGE:'+channel,content_left+4+value_w,y,label_w,image_label,enabled=editable and sock is not None and not is_orm and (not sock.is_linked or len(images)==1))
+                        quick_button('OPEN:'+channel,content_left+8+value_w+label_w,y,open_w,'Open',enabled=editable and sock is not None and not is_orm and (not sock.is_linked or len(images)==1))
+                        quick_button('REMOVE:'+channel,content_left+12+value_w+label_w+open_w,y,remove_w,'X',enabled=editable and bool(sock and sock.is_linked))
                     ao_tex = _ao_tex_node(active)
-                    avail = width-36
+                    avail = content_width
                     value_w = min(176,max(88,avail//3))
                     settings_w = 82; open_w = 42 if avail>=185 else 27; remove_w = 22
                     image_w = avail-value_w-settings_w-open_w-remove_w-16
                     if image_w < 24:
                         settings_w = 62
                         image_w = avail-value_w-settings_w-open_w-remove_w-16
-                    x = left+8; y=qy+54+row_shift
+                    x = content_left; y=qy+54+row_shift
                     quick_button('AO_IMAGE_LABEL',x,y,value_w,'Ambient Occlusion',tint=channel_tints['Ambient Occlusion'],enabled=editable and node is not None)
                     x += value_w+4
                     quick_button('AO_IMAGE',x,y,image_w,ao_tex.image.name if ao_tex and ao_tex.image else 'Choose AO Image',enabled=editable and node is not None)
@@ -5489,14 +5989,14 @@ class _GridRuntime:
                     tex = _orm_node(active)
                     # Dedicated packed-texture row, aligned with the four shader rows.
                     # Leave the bottom-right resize handle clear of all hit targets.
-                    avail = width-36
+                    avail = content_width
                     value_w = min(176,max(88,avail//3))
                     settings_w = 82; open_w = 42 if avail>=185 else 27; remove_w = 22
                     image_w = avail-value_w-settings_w-open_w-remove_w-16
                     if image_w < 24:
                         settings_w = 62
                         image_w = avail-value_w-settings_w-open_w-remove_w-16
-                    x = left+8; y=qy+30+row_shift
+                    x = content_left; y=qy+30+row_shift
                     quick_button('ORM_IMAGE_LABEL',x,y,value_w,'ORM Packed',tint=channel_tints['ORM Packed'],enabled=editable and node is not None)
                     x += value_w+4
                     quick_button('ORM_IMAGE',x,y,image_w,tex.image.name if tex and tex.image else 'Choose ORM Image',enabled=editable and node is not None)
@@ -5508,20 +6008,28 @@ class _GridRuntime:
                     quick_button('ORM_SETTINGS',x,y,settings_w,settings_label,enabled=editable and tex is not None)
                     x += settings_w+4
                     quick_button('ORM_REMOVE',x,y,remove_w,'X',enabled=editable and tex is not None)
-                    quick_button('VERTEX_BLEND',left+8,qy+6+row_shift,width-32,('Edit Vertex Paint Blend' if active.get('cme_vertex_blend_mode') else '+ Vertex Paint Blend (RGB / Alpha)'),tint=(.25,.22,.35,1),enabled=True)
-                    settings_width = max(80, (width-36)* 3//5)
-                    quick_button('SURFACE_SETTINGS',left+8,qy+6,settings_width,'Material Settings',tint=(.29,.34,.43,1),enabled=editable)
-                    culling = bool(getattr(active, 'use_backface_culling', False))
-                    quick_button('BACKFACE_CULLING',left+12+settings_width,qy+6,width-36-settings_width,'Backface Culling: '+('On' if culling else 'Off'),tint=(.15,.34,.57,1) if culling else (.20,.22,.25,1),enabled=editable and hasattr(active,'use_backface_culling'))
+                    quick_button('VERTEX_BLEND',content_left,qy+6+row_shift,content_width,('Edit Vertex Paint Blend' if active.get('cme_vertex_blend_mode') else '+ Vertex Paint Blend (RGB / Alpha)'),tint=(.25,.22,.35,1),enabled=True)
+                    from . import bake_ao
+                    target = _grid_target_viewport(self)
+                    view = target[2] if target else None
+                    preview_on = bake_ao.preview_active(view)
+                    buttons = [('SURFACE_SETTINGS','Material Settings','Settings',False,editable),
+                               ('VERTEX_PREVIEW','Vertex Color','VC',preview_on,view is not None),
+                               ('BACKFACE_CULLING','Backface Culling','Cull',bool(view.spaces.active.shading.show_backface_culling) if view else False,view is not None),
+                               ('FACE_ORIENTATION','Face Orientation','Faces',bool(view.spaces.active.overlay.show_face_orientation and view.spaces.active.overlay.show_overlays) if view else False,view is not None)]
+                    bw = max(1,(content_width-12)//4)
+                    for i,(key,label,short,on,enabled) in enumerate(buttons):
+                        status = '' if i==0 else (': On' if on else ': Off')
+                        quick_button(key,content_left+i*(bw+4),qy+6,content_right-(content_left+i*(bw+4)) if i==3 else bw,fit_label((label if bw>=135 else short)+status,bw-8),tint=(.29,.34,.43,1) if i==0 else (.15,.34,.57,1) if on else (.20,.22,.25,1),enabled=enabled)
                 else:
-                    text(left+9,qy+43,fit_label('Select a material to edit its color and texture',width-22),12)
+                    text(content_left+1,qy+43,fit_label('Select a material to edit its color and texture',content_width-8),12)
                 bottom += quick_height
                 height -= quick_height
             # Single action row: page status, remove all, pin, delete, assign.
             # Keep mouse hit rectangles identical to the painted buttons.
             status_w = min(100, max(40, width//6))
-            bx = left + status_w + 6
-            end = left + width - 20
+            bx = content_left + status_w
+            end = content_right
             gap = 4
             actions = [('NEW','+ New',(.18,.28,.42,1),True), ('DUPLICATE','Duplicate',(.24,.36,.48,1),bool(active))]
             if object_controls: actions.append(('REMOVE_ALL','Clear All Slots',(.36,.19,.21,1),True))
@@ -5532,6 +6040,9 @@ class _GridRuntime:
                         ('HIDE_ALL_GRID','Hide All',(.23,.24,.31,1),True),
                         ('DELETE','Delete',(.43,.19,.21,1),object_controls and any(deletable(m) for m in targets)),
                         ('ASSIGN','Assign',(.18,.42,.24,1),True)]
+            # Swap creation and visibility button positions, retaining their original actions.
+            order = {'HIDE_GRID': 0, 'HIDE_ALL_GRID': 1, 'REMOVE_ALL': 2, 'PIN': 3, 'NEW': 4, 'DUPLICATE': 5, 'DELETE': 6, 'ASSIGN': 7}
+            actions.sort(key=lambda item: order[item[0]])
             available = max(0,end-bx-gap*(len(actions)-1))
             weights = [2 if key=='REMOVE_ALL' else 1 for key,_,_,_ in actions]
             total_weight = sum(weights)
@@ -5559,45 +6070,48 @@ class _GridRuntime:
             status=f'{page+1}/{max(1,(len(mats)+self.capacity-1)//self.capacity)} · {len(selected(self.scene))} sel.'
             blf.size(0,12)
             while len(status)>1 and blf.dimensions(0,status)[0]>status_w-4: status=status[:-1]
-            text(left+6,bottom+8,status,12)
+            text(content_left,bottom+8,status,12)
             if edit_faces:
                 # Dedicated row above the regular footer; avoids cramped labels
                 # even if the palette contains only one material.
-                half = (width-12)//2
+                half = (content_width-4)//2
                 for i,(key,label) in enumerate((('SELECT','Select Faces'),('DESELECT','Deselect Faces'))):
-                    bx = left+4+i*(half+4); by = bottom+26
-                    self.face_bounds[key] = (bx,by,bx+half,by+22)
-                    rect(bx,by,half,22,(.20,.22,.25,1))
+                    bx = content_left+i*(half+4); by = bottom+26
+                    face_w = content_right-bx if i==1 else half
+                    self.face_bounds[key] = (bx,by,bx+face_w,by+22)
+                    rect(bx,by,face_w,22,(.20,.22,.25,1))
                     blf.size(0,12)
                     if blf.dimensions(0,label)[0] > half-6: label = 'Select' if i == 0 else 'Deselect'
                     text(bx+max(2,(half-blf.dimensions(0,label)[0])/2),by+6,label,12)
             tools_y = bottom + extra_footer
-            labels = [('ALL','All'),('SELECTED','Selected'),('FAVORITES','Favorites')]
+            labels = [('ALL','All'),('AUTO_SELECT_USERS','Auto Select Users' if width >= 820 else 'Auto Users'),('SELECTED','Selected'),('FAVORITES','Favorites')]
             if not self.detached: labels.append(('PICK','Pick'))
             favorites = {slot.material for slot in self.scene.cme_favorites if slot.material}
             starred = material(self.scene) in favorites
             labels.append(('STAR','Unstar' if starred else 'Star'))
             if not self.detached: labels.append(('DETACH','Window'))
             prefs = cme_prefs()
-            tw = (width-12)//len(labels)
+            tw = (content_width+2)//len(labels)
             for i,(key,label) in enumerate(labels):
-                bx=left+4+i*tw
-                self.tool_bounds[key]=(bx,tools_y,bx+tw-2,tools_y+22)
-                on = key == self.scene.cme_filter or (key=='PICK' and self.eyedropper) or (key=='OVERRIDE' and bool(bpy.context.view_layer.material_override)) or (key=='STAR' and starred)
-                rect(bx,tools_y,tw-2,22,(.15,.34,.57,1) if on else (.20,.22,.25,1))
+                bx=content_left+i*tw
+                cell_w=content_right-bx if i==len(labels)-1 else tw-2
+                self.tool_bounds[key]=(bx,tools_y,bx+cell_w,tools_y+22)
+                on = key == self.scene.cme_filter or (key=='PICK' and self.eyedropper) or (key=='OVERRIDE' and bool(bpy.context.view_layer.material_override)) or (key=='STAR' and starred) or (key=='AUTO_SELECT_USERS' and self.scene.cme_auto_select_users)
+                rect(bx,tools_y,cell_w,22,(.15,.34,.57,1) if on else (.20,.22,.25,1))
                 blf.size(0,12)
                 while len(label)>1 and blf.dimensions(0,label)[0]>tw-6: label=label[:-1]
                 text(bx+3,tools_y+6,label,12)
             extra = [('OVERRIDE','Material Override'), ('ASSIGN_SLOT','Assign to Slot'), ('ADD_SLOT','+ New Slot'), ('SELECT_USERS','Select Users')]
-            step = (width-12)//len(extra)
+            step = (content_width+2)//len(extra)
             extra_tints = {'OVERRIDE':(.20,.30,.56,1), 'ASSIGN_SLOT':(.28,.25,.20,1), 'ADD_SLOT':(.18,.38,.24,1), 'SYNC':(.28,.24,.44,1), 'SELECT_USERS':(.22,.38,.48,1)}
             for i,(key,label) in enumerate(extra):
-                bx=left+4+i*step; by=tools_y-26
+                bx=content_left+i*step; by=tools_y-26
+                cell_w=content_right-bx if i==len(extra)-1 else step-2
                 enabled = (bpy.ops.cme.edit_material_slot.poll() if key == 'ADD_SLOT' else bpy.ops.cme.assign_grid_slot.poll() if key == 'ASSIGN_SLOT' else bool(material(self.scene) and bpy.context.mode == 'OBJECT') if key == 'SELECT_USERS' else True)
-                if enabled: self.tool_bounds[key]=(bx,by,bx+step-2,by+22)
+                if enabled: self.tool_bounds[key]=(bx,by,bx+cell_w,by+22)
                 on = key=='OVERRIDE' and bool(bpy.context.view_layer.material_override)
                 tint = (.50,.27,.68,1) if on else extra_tints.get(key, (.20,.22,.25,1))
-                rect(bx,by,step-2,22,tint if enabled else (.115,.125,.14,1))
+                rect(bx,by,cell_w,22,tint if enabled else (.115,.125,.14,1))
                 blf.size(0,12)
                 while len(label)>1 and blf.dimensions(0,label)[0]>step-10: label=label[:-1]
                 text(bx+4,by+6,label,12)
@@ -6019,6 +6533,26 @@ def _open_uv_window(context):
     area.tag_redraw()
 
 
+class CME_OT_open_shader_window(Operator):
+    bl_idname = 'cme.open_shader_window'
+    bl_label = 'Open Shader Editor Window'
+    bl_description = 'Open a separate Shader Editor window for the current material'
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.window and context.area and context.area.type in {'VIEW_3D', 'NODE_EDITOR'})
+
+    def execute(self, context):
+        ob = context.view_layer.objects.active
+        mat = material(context.scene) or (ob.active_material if ob else None)
+        try:
+            _open_shader_window(context, mat)
+        except (RuntimeError, ReferenceError, AttributeError, TypeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 class CME_OT_open_uv_window(Operator):
     bl_idname = 'cme.open_uv_window'
     bl_label = 'Open UV Editor Window'
@@ -6051,6 +6585,8 @@ class CME_OT_detach(Operator):
         source_window, source_area = context.window, context.area
         before = {w.as_pointer() for w in wm.windows}
         _detached_windows.intersection_update(before)
+        for key in list(_detached_viewports):
+            if key not in before: _detached_viewports.pop(key, None)
         if _detached_windows:
             self.report({'INFO'}, 'An independent material window is already open')
             return {'CANCELLED'}
@@ -6079,8 +6615,11 @@ class CME_OT_detach(Operator):
             region = next((r for r in area.regions if r.type == 'WINDOW'), None)
             if region is None: raise RuntimeError('No window region in duplicated editor')
             _detached_windows.add(win.as_pointer())
+            if source_area.type == 'VIEW_3D':
+                source_region = next((r for r in source_area.regions if r.type == 'WINDOW'), None)
+                if source_region: _detached_viewports[win.as_pointer()] = (source_window.as_pointer(), source_window.screen.as_pointer(), source_area.as_pointer(), source_region.as_pointer())
             with context.temp_override(window=win, area=area, region=region):
-                result = bpy.ops.cme.clickable_grid('INVOKE_DEFAULT')
+                result = bpy.ops.cme.open_material_grid('INVOKE_DEFAULT')
             if 'RUNNING_MODAL' not in result:
                 _detached_windows.discard(win.as_pointer())
                 raise RuntimeError('Use the configured Material Grid Shortcut in the duplicated editor to open the grid')
@@ -6112,7 +6651,7 @@ class CME_OT_grid_layout(Operator):
 
 
 class CME_OT_grid(Operator):
-    bl_idname = 'cme.clickable_grid'
+    bl_idname = 'cme.open_material_grid'
     bl_label = 'Open Clickable Material Grid'
     bl_description = 'Toggle material grid. Drag header to move; click X or repeat shortcut to close. Ctrl/Shift multi-select; scroll over grid to change pages'
 
@@ -6167,7 +6706,7 @@ class CME_OT_grid(Operator):
         if state is not None: state.close()
 
 
-# New shortcut operator ID avoids inheriting old modifier-heavy user overrides.
+# Compatibility operator for existing custom keymaps and scripts.
 class CME_OT_grid_single_key(Operator):
     bl_idname = 'cme.grid_single_key'
     bl_label = 'Open Clickable Material Grid'
@@ -6178,27 +6717,138 @@ class CME_OT_grid_single_key(Operator):
         return CME_OT_grid.poll(context)
 
     def execute(self, context):
-        result = bpy.ops.cme.clickable_grid('INVOKE_DEFAULT')
+        result = bpy.ops.cme.open_material_grid('INVOKE_DEFAULT')
         return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
 
+
+
+class CME_OT_legacy_grid(Operator):
+    bl_idname = 'cme.clickable_grid'
+    bl_label = 'Open Clickable Material Grid (Legacy)'
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        return CME_OT_grid.poll(context)
+
+    def execute(self, context):
+        result = bpy.ops.cme.open_material_grid('INVOKE_DEFAULT')
+        return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
 
 _addon_keymaps = []
 
 
+# EMPTY means an editor-independent keymap *type*, not that every such map
+# is active everywhere. In particular animation/Outliner/Text Editor maps
+# must not suppress bindings in the 3D View or Node Editor.
+_GLOBAL_SHORTCUT_MAPS = frozenset({'Window','Screen','Screen Editing','User Interface','View2D','View2D Buttons List','Frames','Grease Pencil','Annotation'})
+_VIEW3D_MODE_MAPS = frozenset({'Object Mode','Object Non-modal','Mesh','Curve','Curves','Sculpt Curves','Sculpt','Armature','Pose','Lattice','Metaball','Font','Vertex Paint','Weight Paint','Image Paint','Particle','Particle Edit','Paint Face Mask (Weight, Vertex, Texture)','Paint Vertex Selection (Weight, Vertex)','Paint Weight','Paint Vertex','Paint Image','3D View Generic'})
+_NODE_MODE_MAPS = frozenset({'Node Generic','Node Editor Generic','Node Tool: Select','Node Tool: Tweak'})
+
+
+def _shortcut_map_applies(km, space):
+    if getattr(km,'is_modal',False): return False
+    if km.space_type == space: return True
+    if km.space_type != 'EMPTY': return False
+    name = km.name
+    if name in _GLOBAL_SHORTCUT_MAPS: return True
+    if space == 'VIEW_3D':
+        return name in _VIEW3D_MODE_MAPS or name.startswith(('3D View','Grease Pencil','Sculpt','Paint '))
+    return name in _NODE_MODE_MAPS or name.startswith(('Node Editor','Node Tool:'))
+
+
+def _native_shortcut_conflict(configs, space, binding):
+    """Conservative check of applicable loaded, non-modal keymaps."""
+    key,ctrl,shift,alt,oskey=binding
+    if key=='NONE': return None
+    user=getattr(configs,'user',None)
+    base=user if user is not None and len(user.keymaps) else getattr(configs,'active',None)
+    for config in (base,getattr(configs,'addon',None)):
+        if config is None: continue
+        for km in config.keymaps:
+            if not _shortcut_map_applies(km,space): continue
+            for item in km.keymap_items:
+                if not item.active or item.idname in _SHORTCUT_OPS.values() or item.idname in _LEGACY_GRID_OPS or item.type!=key: continue
+                if item.value not in {'PRESS','ANY','CLICK','DOUBLE_CLICK','CLICK_DRAG','RELEASE'}: continue
+                if getattr(item,'key_modifier','NONE')!='NONE': continue
+                if getattr(item,'hyper',0) not in (0,-1): continue
+                if item.any or all(getattr(item,f) in (int(v),-1) for f,v in zip(_SHORTCUT_FIELDS[1:],(ctrl,shift,alt,oskey))):
+                    return km.name+': '+item.idname
+    return None
+
+
+def _effective_shortcut_status(configs, prefix, binding):
+    """Read effective native entries, rather than only saved preferences."""
+    user = getattr(configs,'user',None)
+    if user is None: return ['Effective keymap unavailable']
+    out=[]
+    for name in ('3D View','Node Editor'):
+        if prefix=='bake' and name=='Node Editor': continue
+        km=user.keymaps.get(name)
+        items=[i for i in km.keymap_items if i.idname==_SHORTCUT_OPS[prefix]] if km else []
+        active=[i for i in items if i.active]
+        if not active:
+            out.append(name+': '+('disabled in native keymap' if items else 'not bound'))
+            continue
+        labels=[]
+        for item in active:
+            if item.any or getattr(item,'key_modifier','NONE')!='NONE' or any(getattr(item,f) not in (0,1) for f in _SHORTCUT_FIELDS[1:]):
+                labels.append(getattr(item,'name',item.type)+' (native override)')
+            else:
+                labels.append(_shortcut_text((item.type,)+tuple(bool(getattr(item,f)) for f in _SHORTCUT_FIELDS[1:])))
+        out.append(name+': '+', '.join(labels))
+    return out
+
 def _register_keymaps(key=None):
-    config = bpy.context.window_manager.keyconfigs.addon
+    configs = bpy.context.window_manager.keyconfigs
+    config = configs.addon
+    _shortcut_notices.clear()
     if config is None: return
     prefs = cme_prefs()
-    key = key if key is not None else (prefs.grid_key if prefs else 'NONE')
-    for name, space in (('3D View', 'VIEW_3D'), ('Node Editor', 'NODE_EDITOR')):
-        if key != 'NONE':
-            km = config.keymaps.new(name=name, space_type=space, region_type='WINDOW')
-            kmi = km.keymap_items.new('cme.grid_single_key', key, 'PRESS')
-            _addon_keymaps.append((km, kmi))
-        if prefs and prefs.uv_key != 'NONE':
-            km = config.keymaps.new(name=name, space_type=space, region_type='WINDOW')
-            kmi = km.keymap_items.new('cme.open_uv_window', prefs.uv_key, 'PRESS', ctrl=prefs.uv_ctrl, shift=prefs.uv_shift, alt=prefs.uv_alt)
-            _addon_keymaps.append((km, kmi))
+    _migrate_shortcut_preferences(prefs)
+    bindings={p:_shortcut_binding(prefs,p) if prefs is not None else _SHORTCUT_DEFAULTS[p] for p in _SHORTCUT_TARGETS}
+    if key is not None: bindings['grid']=(key,)+bindings['grid'][1:]
+    seen={}
+    desired={}
+    for prefix,binding in bindings.items():
+        if binding[0]=='NONE': continue
+        if binding in seen:
+            _shortcut_notices[prefix]=['Skipped: same shortcut as '+_SHORTCUT_LABELS[seen[binding]]]
+            continue
+        seen[binding]=prefix
+        for name, space in (('3D View','VIEW_3D'),('Node Editor','NODE_EDITOR')):
+            if prefix=='bake' and space!='VIEW_3D': continue
+            conflict=_native_shortcut_conflict(configs,space,binding)
+            if conflict:
+                if binding==_SHORTCUT_DEFAULTS[prefix]:
+                    _shortcut_notices.setdefault(prefix,[]).append('Skipped in '+name+': '+conflict)
+                    continue
+                _shortcut_notices.setdefault(prefix,[]).append('Potential conflict in '+name+': '+conflict)
+            desired[(name,space,_SHORTCUT_OPS[prefix])]=binding
+
+    # Preserve item identity across preference edits. Rebuilding every item
+    # creates new IDs and can interact badly with Blender's native user diffs.
+    for index in range(len(_addon_keymaps)-1,-1,-1):
+        km,kmi=_addon_keymaps[index]
+        identity=(km.name,km.space_type,kmi.idname)
+        binding=desired.pop(identity,None)
+        if binding is None:
+            km.keymap_items.remove(kmi)
+            del _addon_keymaps[index]
+            continue
+        if kmi.type != binding[0]: kmi.type=binding[0]
+        if kmi.value != 'PRESS': kmi.value='PRESS'
+        for field,value in zip(_SHORTCUT_FIELDS[1:],binding[1:]):
+            if getattr(kmi,field)!=value: setattr(kmi,field,value)
+        if not kmi.active: kmi.active=True
+
+    maps={}
+    for (name,space,op),binding in desired.items():
+        if (name,space) not in maps:
+            maps[(name,space)]=config.keymaps.new(name=name,space_type=space,region_type='WINDOW')
+        km=maps[(name,space)]
+        kmi=km.keymap_items.new(op,binding[0],'PRESS',**dict(zip(_SHORTCUT_FIELDS[1:],binding[1:])))
+        _addon_keymaps.append((km,kmi))
 
 
 def _unregister_keymaps():
@@ -6207,8 +6857,17 @@ def _unregister_keymaps():
         except (ReferenceError, RuntimeError, ValueError): pass
     _addon_keymaps.clear()
 
+
+_history_in_progress = False
+
 @bpy.app.handlers.persistent
 def _reset_runtime(*args):
+    global _history_in_progress
+    _history_in_progress = False
+    from . import bake_ao
+    _vertex_live_sessions.clear()
+    _vertex_dialogs.clear()
+    bake_ao.close_overlays()
     _release_shader_pins(force=True)
     if bpy.app.timers.is_registered(_launch_image_browser):
         bpy.app.timers.unregister(_launch_image_browser)
@@ -6218,11 +6877,60 @@ def _reset_runtime(*args):
     _image_browser_cooldown.clear()
     for instance in list(_grid_instances): instance.close()
     _detached_windows.clear()
+    _detached_viewports.clear()
     _clear_preview_pixels()
     invalidate_materials()
 
+def _history_step(label, fn):
+    try:
+        fn()
+        return True
+    except Exception as exc:
+        print(f'Compact Material Editor history {label}: {exc}')
+        return False
+
+
+@bpy.app.handlers.persistent
+def _history_prepare(*args):
+    global _history_in_progress
+    _history_in_progress = True
+    from . import bake_ao
+    # Fail closed per component, not for the entire history handler.
+    _history_step('cancel bake', bake_ao.cancel_active_bake)
+    _history_step('restore previews', bake_ao.restore_viewport_preview)
+    _history_step('release pins', lambda: _release_shader_pins(force=True))
+    def clear_browser():
+        if bpy.app.timers.is_registered(_launch_image_browser):
+            bpy.app.timers.unregister(_launch_image_browser)
+    _history_step('browser timer', clear_browser)
+    _image_browser_pending.clear(); _image_browser_windows.clear()
+    _rename_dialog_windows.clear(); _image_browser_cooldown.clear()
+    for token in list(_vertex_live_sessions):
+        _history_step('restore live material', lambda token=token: _vertex_live_restore(token))
+    _vertex_live_sessions.clear(); _vertex_dialogs.clear()
+    for instance in list(_grid_instances)+list(bake_ao._overlays):
+        if not _history_step('suspend editor', instance.history_prepare):
+            _history_step('close unsafe editor', instance.close)
+    _history_step('clear previews', _clear_preview_pixels)
+    _history_step('invalidate materials', invalidate_materials)
+
+
+@bpy.app.handlers.persistent
+def _history_resume(*args):
+    global _history_in_progress
+    try:
+        from . import bake_ao
+        for instance in list(_grid_instances)+list(bake_ao._overlays):
+            if instance.history_suspended:
+                if not _history_step('resume editor', instance.history_resume):
+                    _history_step('close unsafe editor', instance.close)
+    finally:
+        _history_in_progress = False
+
+
 @bpy.app.handlers.persistent
 def _preview_cache_updates(scene, depsgraph):
+    if _history_in_progress: return
     _release_shader_pins()
     if not _grid_instances: return
     changed = set()
@@ -6239,7 +6947,7 @@ def _preview_cache_updates(scene, depsgraph):
     if not changed and not trees and not image_changed: return
     now = monotonic()
     for grid in list(_grid_instances):
-        if grid.live_context() is None or grid.scene.cme_text_tiles: continue
+        if grid.history_suspended or grid.scene is None or grid.live_context() is None or grid.scene.cme_text_tiles: continue
         active = material(grid.scene)
         for key in list(grid.preview_signatures):
             if key[1] not in changed and not trees and not image_changed: continue
@@ -6255,85 +6963,130 @@ def _preview_cache_updates(scene, depsgraph):
         try: grid.redraw()
         except (ReferenceError,RuntimeError): pass
 
-classes = (CME_OT_texture_mapping, CME_OT_extra_maps, CME_OT_apply_extra_map, CME_OT_bake_vertex_displacement, CME_OT_open_uv_window, CME_OT_rename_slot_material, CME_OT_vertex_blend_apply_top, CME_OT_vertex_blend, CME_OT_assign_grid_shortcut, CME_OT_grid_layout, CME_OT_custom_properties_popup, CME_OT_assign_grid_slot, CME_OT_edit_material_slot, CME_OT_material_slots_popup, CME_OT_alpha_source, CME_OT_ao_settings, CME_OT_remove_ao, CME_OT_orm_settings, CME_OT_remove_orm, CME_Preferences, CME_OT_quick_color, CME_OT_browse_channel_image, CME_OT_open_channel_image, CME_OT_choose_channel_image, CME_OT_remove_texture, CME_OT_disconnect_channel, CME_OT_reload_texture, CME_OT_override, CME_OT_isolate, CME_OT_clean_slots, CME_OT_copy_properties, CME_OT_paste_properties, CME_Slot, CME_OT_drop_material, CME_OT_detach, CME_OT_grid, CME_OT_grid_single_key, CME_OT_batch, CME_OT_action, CME_OT_assign_material, CME_OT_remove_all_materials, CME_OT_select_faces, CME_OT_material_options, CME_OT_preview, CME_OT_delete, CME_OT_refresh_previews, CME_MT_material_context, CME_PT_view, CME_PT_shader)
-def register():
-    for cls in classes: bpy.utils.register_class(cls)
-    _register_keymaps()
-    bpy.types.UI_MT_button_context_menu.append(_grid_shortcut_context_menu)
-    if _preview_cache_updates not in bpy.app.handlers.depsgraph_update_post:
-        bpy.app.handlers.depsgraph_update_post.append(_preview_cache_updates)
-    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
-        if _reset_runtime not in handlers: handlers.append(_reset_runtime)
-    bpy.types.Scene.cme_shader_mode = bpy.props.EnumProperty(name="Shader Mode", items=[("SIMPLE","Simple","Quick channel and texture editing"),("ADVANCED","Advanced","Detailed shader and mapping settings")], default="SIMPLE")
-    bpy.types.Scene.cme_advanced_shader = BoolProperty(default=False)
-    bpy.types.Scene.cme_show_textures = BoolProperty(default=True)
-    bpy.types.Scene.cme_extra_tools = BoolProperty(default=False)
-    bpy.types.Scene.cme_texture_node = bpy.props.StringProperty(default='')
-    bpy.types.Scene.cme_grid_minimized = BoolProperty(default=False)
-    bpy.types.Scene.cme_auto_select_users = BoolProperty(name='Auto Select Users', description='Select visible selectable objects using any selected material when clicking a material slot (Object Mode)', default=False)
-    bpy.types.Scene.cme_follow_objects = BoolProperty(name='Follow Object Selection', description='Highlight materials of selected objects while the floating grid is open', default=True)
-    bpy.types.Scene.cme_favorites = CollectionProperty(type=CME_Slot)
-    bpy.types.Scene.cme_pinned = CollectionProperty(type=CME_Slot)
-    bpy.types.Scene.cme_hidden_grid = CollectionProperty(type=CME_Slot)
-    bpy.types.Scene.cme_filter = bpy.props.EnumProperty(name='Material Filter',items=[('ALL','All',''),('SELECTED','Selected Objects',''),('FAVORITES','Favorites',''),('PINNED','Pinned','')],default='ALL')
-    bpy.types.Scene.cme_selection = CollectionProperty(type=CME_Slot)
-    bpy.types.Scene.cme_rows = IntProperty(default=3,min=1,max=24)
-    bpy.types.Scene.cme_slots = CollectionProperty(type=CME_Slot)
-    bpy.types.Scene.cme_active = PointerProperty(type=bpy.types.Material)
-    bpy.types.Scene.cme_page = IntProperty(default=0,min=0)
-    bpy.types.Scene.cme_project_scope = BoolProperty(default=False)
-    bpy.types.Scene.cme_columns = IntProperty(default=3,min=1,max=12)
-    bpy.types.Scene.cme_text_tiles = BoolProperty(name="Material Names Only", default=False)
-    bpy.types.Scene.cme_preview_size = IntProperty(default=5,min=2,max=10)
-    bpy.types.Scene.cme_delayed_preview = BoolProperty(name="Delayed Preview", description="Keep cached thumbnails while editing; complex shaders use manual refresh", default=True)
-    bpy.types.Scene.cme_search = bpy.props.StringProperty(default="")
-    bpy.types.Scene.cme_grid_size = bpy.props.IntVectorProperty(name="Material Grid Size", size=2, default=(0, 0), min=0)
-    bpy.types.Scene.cme_grid_position = bpy.props.FloatVectorProperty(name='Material Grid Position', size=2, default=(0.5,0.5), min=0.0,max=1.0)
+classes = (CME_OT_scene_backface_culling, CME_OT_texture_mapping, CME_OT_extra_maps, CME_OT_apply_extra_map, CME_OT_bake_vertex_displacement, CME_OT_open_uv_window, CME_OT_open_shader_window, CME_OT_assign_editor_shortcut, CME_OT_restore_default_shortcuts, CME_OT_rename_slot_material, CME_OT_vertex_blend_apply_top, CME_OT_vertex_blend, CME_OT_assign_grid_shortcut, CME_OT_grid_layout, CME_OT_custom_properties_popup, CME_OT_assign_grid_slot, CME_OT_edit_material_slot, CME_OT_material_slots_popup, CME_OT_alpha_source, CME_OT_ao_settings, CME_OT_remove_ao, CME_OT_orm_settings, CME_OT_remove_orm, CME_Preferences, CME_OT_quick_color, CME_OT_browse_channel_image, CME_OT_open_channel_image, CME_OT_choose_channel_image, CME_OT_remove_texture, CME_OT_disconnect_channel, CME_OT_reload_texture, CME_OT_override, CME_OT_isolate, CME_OT_clean_slots, CME_OT_copy_properties, CME_OT_paste_properties, CME_Slot, CME_OT_drop_material, CME_OT_detach, CME_OT_grid, CME_OT_grid_single_key, CME_OT_legacy_grid, CME_OT_batch, CME_OT_action, CME_OT_assign_material, CME_OT_remove_all_materials, CME_OT_select_faces, CME_OT_material_options, CME_OT_preview, CME_OT_delete, CME_OT_refresh_previews, CME_MT_material_context, CME_PT_view, CME_PT_shader)
+_registered_classes = []
+_registered_scene_props = []
+_menu_registered = False
+_registration_complete = False
 
-def unregister():
-    _vertex_dialogs.clear()
-    for token in list(_vertex_live_sessions): _vertex_live_restore(token)
-    for instance in list(_grid_instances): instance.close()
-    bpy.types.UI_MT_button_context_menu.remove(_grid_shortcut_context_menu)
-    _release_shader_pins(force=True)
-    if bpy.app.timers.is_registered(_launch_image_browser):
-        bpy.app.timers.unregister(_launch_image_browser)
-    _image_browser_pending.clear()
-    _image_browser_windows.clear()
-    _rename_dialog_windows.clear()
-    _image_browser_cooldown.clear()
-    _clear_preview_pixels()
+
+def _cleanup_registration():
+    global _menu_registered, _registration_complete
+    from . import bake_ao
+    if _menu_registered:
+        bpy.types.UI_MT_button_context_menu.remove(_grid_shortcut_context_menu)
+        _menu_registered = False
     if _preview_cache_updates in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_preview_cache_updates)
+    for handlers, callback in (
+        (bpy.app.handlers.load_pre,_reset_runtime),
+        (bpy.app.handlers.undo_pre,_history_prepare), (bpy.app.handlers.redo_pre,_history_prepare),
+        (bpy.app.handlers.undo_post,_history_resume), (bpy.app.handlers.redo_post,_history_resume),
+    ):
+        if callback in handlers: handlers.remove(callback)
     _unregister_keymaps()
-    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
-        if _reset_runtime in handlers: handlers.remove(_reset_runtime)
-    for instance in list(_grid_instances): instance.close()
-    invalidate_materials()
-    del bpy.types.Scene.cme_shader_mode
-    del bpy.types.Scene.cme_advanced_shader
-    del bpy.types.Scene.cme_show_textures
-    del bpy.types.Scene.cme_extra_tools
-    del bpy.types.Scene.cme_texture_node
-    del bpy.types.Scene.cme_grid_minimized
-    del bpy.types.Scene.cme_auto_select_users
-    del bpy.types.Scene.cme_follow_objects
-    del bpy.types.Scene.cme_filter
-    del bpy.types.Scene.cme_pinned
-    del bpy.types.Scene.cme_hidden_grid
-    del bpy.types.Scene.cme_favorites
-    del bpy.types.Scene.cme_selection
-    del bpy.types.Scene.cme_rows
-    del bpy.types.Scene.cme_text_tiles
-    del bpy.types.Scene.cme_preview_size
-    del bpy.types.Scene.cme_delayed_preview
-    del bpy.types.Scene.cme_search
-    del bpy.types.Scene.cme_grid_size
-    del bpy.types.Scene.cme_grid_position
-    del bpy.types.Scene.cme_project_scope
-    del bpy.types.Scene.cme_columns
-    del bpy.types.Scene.cme_page
-    del bpy.types.Scene.cme_active
-    del bpy.types.Scene.cme_slots
-    _detached_windows.clear()
-    for cls in reversed(classes): bpy.utils.unregister_class(cls)
+    for name in reversed(_registered_scene_props):
+        if hasattr(bpy.types.Scene, name): delattr(bpy.types.Scene, name)
+    _registered_scene_props.clear()
+    for cls in reversed(_registered_classes): bpy.utils.unregister_class(cls)
+    _registered_classes.clear()
+    bake_ao.unregister()
+    _registration_complete = False
+
+
+def register():
+    global _menu_registered, _registration_complete
+    from . import bake_ao
+    if _registration_complete: return
+    try:
+        bake_ao.register()
+        for cls in classes:
+            bpy.utils.register_class(cls)
+            _registered_classes.append(cls)
+        bpy.types.UI_MT_button_context_menu.append(_grid_shortcut_context_menu)
+        _menu_registered = True
+        if _preview_cache_updates not in bpy.app.handlers.depsgraph_update_post:
+            bpy.app.handlers.depsgraph_update_post.append(_preview_cache_updates)
+        for handlers, callback in (
+            (bpy.app.handlers.load_pre,_reset_runtime),
+            (bpy.app.handlers.undo_pre,_history_prepare), (bpy.app.handlers.redo_pre,_history_prepare),
+            (bpy.app.handlers.undo_post,_history_resume), (bpy.app.handlers.redo_post,_history_resume),
+        ):
+            if callback not in handlers: handlers.append(callback)
+        bpy.types.Scene.cme_shader_mode = bpy.props.EnumProperty(name="Shader Mode", items=[("SIMPLE","Simple","Quick channel and texture editing"),("ADVANCED","Advanced","Detailed shader and mapping settings")], default="SIMPLE")
+        _registered_scene_props.append('cme_shader_mode')
+        bpy.types.Scene.cme_advanced_shader = BoolProperty(default=False)
+        _registered_scene_props.append('cme_advanced_shader')
+        bpy.types.Scene.cme_show_textures = BoolProperty(default=True)
+        _registered_scene_props.append('cme_show_textures')
+        bpy.types.Scene.cme_extra_tools = BoolProperty(default=False)
+        _registered_scene_props.append('cme_extra_tools')
+        bpy.types.Scene.cme_texture_node = bpy.props.StringProperty(default='')
+        _registered_scene_props.append('cme_texture_node')
+        bpy.types.Scene.cme_grid_minimized = BoolProperty(default=False)
+        _registered_scene_props.append('cme_grid_minimized')
+        bpy.types.Scene.cme_auto_select_users = BoolProperty(name='Auto Select Users', description='Select visible selectable objects using any selected material when clicking a material slot (Object Mode)', default=False)
+        _registered_scene_props.append('cme_auto_select_users')
+        bpy.types.Scene.cme_follow_objects = BoolProperty(name='Follow Object Selection', description='Highlight materials of selected objects while the floating grid is open', default=True)
+        _registered_scene_props.append('cme_follow_objects')
+        bpy.types.Scene.cme_favorites = CollectionProperty(type=CME_Slot)
+        _registered_scene_props.append('cme_favorites')
+        bpy.types.Scene.cme_pinned = CollectionProperty(type=CME_Slot)
+        _registered_scene_props.append('cme_pinned')
+        bpy.types.Scene.cme_hidden_grid = CollectionProperty(type=CME_Slot)
+        _registered_scene_props.append('cme_hidden_grid')
+        bpy.types.Scene.cme_filter = bpy.props.EnumProperty(name='Material Filter',items=[('ALL','All',''),('SELECTED','Selected Objects',''),('FAVORITES','Favorites',''),('PINNED','Pinned','')],default='ALL')
+        _registered_scene_props.append('cme_filter')
+        bpy.types.Scene.cme_selection = CollectionProperty(type=CME_Slot)
+        _registered_scene_props.append('cme_selection')
+        bpy.types.Scene.cme_rows = IntProperty(default=3,min=1,max=24)
+        _registered_scene_props.append('cme_rows')
+        bpy.types.Scene.cme_slots = CollectionProperty(type=CME_Slot)
+        _registered_scene_props.append('cme_slots')
+        bpy.types.Scene.cme_active = PointerProperty(type=bpy.types.Material)
+        _registered_scene_props.append('cme_active')
+        bpy.types.Scene.cme_page = IntProperty(default=0,min=0)
+        _registered_scene_props.append('cme_page')
+        bpy.types.Scene.cme_project_scope = BoolProperty(default=False)
+        _registered_scene_props.append('cme_project_scope')
+        bpy.types.Scene.cme_columns = IntProperty(default=3,min=1,max=12)
+        _registered_scene_props.append('cme_columns')
+        bpy.types.Scene.cme_text_tiles = BoolProperty(name="Material Names Only", default=False)
+        _registered_scene_props.append('cme_text_tiles')
+        bpy.types.Scene.cme_preview_size = IntProperty(default=5,min=2,max=10)
+        _registered_scene_props.append('cme_preview_size')
+        bpy.types.Scene.cme_delayed_preview = BoolProperty(name="Delayed Preview", description="Keep cached thumbnails while editing; complex shaders use manual refresh", default=True)
+        _registered_scene_props.append('cme_delayed_preview')
+        bpy.types.Scene.cme_search = bpy.props.StringProperty(default="")
+        _registered_scene_props.append('cme_search')
+        bpy.types.Scene.cme_grid_size = bpy.props.IntVectorProperty(name="Material Grid Size", size=2, default=(0, 0), min=0)
+        _registered_scene_props.append('cme_grid_size')
+        bpy.types.Scene.cme_grid_position = bpy.props.FloatVectorProperty(name='Material Grid Position', size=2, default=(0.5,0.5), min=0.0,max=1.0)
+        _registered_scene_props.append('cme_grid_position')
+        _register_keymaps()
+        _registration_complete = True
+        _refresh_keyconfigs(bpy.context.window_manager.keyconfigs)
+    except Exception:
+        _cleanup_registration()
+        raise
+
+def unregister():
+    from . import bake_ao
+    try:
+        bake_ao.close_overlays()
+        _vertex_dialogs.clear()
+        for token in list(_vertex_live_sessions): _vertex_live_restore(token)
+        for instance in list(_grid_instances): instance.close()
+        _release_shader_pins(force=True)
+        if bpy.app.timers.is_registered(_launch_image_browser):
+            bpy.app.timers.unregister(_launch_image_browser)
+        _image_browser_pending.clear()
+        _image_browser_windows.clear()
+        _rename_dialog_windows.clear()
+        _image_browser_cooldown.clear()
+        _clear_preview_pixels()
+        invalidate_materials()
+        _detached_windows.clear()
+        _detached_viewports.clear()
+    finally:
+        _cleanup_registration()

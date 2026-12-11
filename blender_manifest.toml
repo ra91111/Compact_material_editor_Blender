@@ -1,13 +1,18 @@
 schema_version = "1.0.0"
 id = "compact_material_editor"
-version = "1.0.37"
+version = "1.0.65"
 name = "Compact Material Editor"
 tagline = "Scene material previews and quick shader editing"
 maintainer = "Peter Gatchev"
 type = "add-on"
+tags = ["Material"]
+copyright = ["2026 Peter Gatchev"]
 blender_version_min = "4.5.0"
 blender_version_max = "5.4.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
 files = "Open texture images selected by the user"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", "*.pyo", "/.git/", "/.gitignore", "/*.zip", "/tests/"]
