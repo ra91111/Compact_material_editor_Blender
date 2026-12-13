@@ -271,6 +271,8 @@ class CME_OT_action(Operator):
                     if scene.cme_pinned[i].material in targets: scene.cme_pinned.remove(i)
             else:
                 for m in targets - pinned: scene.cme_pinned.add().material = m
+                for i in reversed(range(len(scene.cme_hidden_grid))):
+                    if scene.cme_hidden_grid[i].material in targets: scene.cme_hidden_grid.remove(i)
             invalidate_materials()
             if context.area: context.area.tag_redraw()
             return {'FINISHED'}
@@ -286,6 +288,7 @@ class CME_OT_action(Operator):
                     targets -= {slot.material for slot in scene.cme_hidden_grid if slot.material}
                 else:
                     targets = set(selected(scene) or ([mat] if mat else [])) & set(filtered(scene))
+                targets -= {slot.material for slot in scene.cme_pinned if slot.material}
                 if not targets: return {'CANCELLED'}
                 hidden = {slot.material for slot in scene.cme_hidden_grid if slot.material}
                 for target in targets - hidden:
@@ -409,6 +412,19 @@ class CME_OT_action(Operator):
         return {'FINISHED'}
 
 
+def _linked_faces(seeds):
+    seen = set(seeds)
+    pending = list(seen)
+    while pending:
+        face = pending.pop()
+        for vert in face.verts:
+            for other in vert.link_faces:
+                if not other.hide and other not in seen:
+                    seen.add(other)
+                    pending.append(other)
+    return seen
+
+
 class CME_OT_assign_material(Operator):
     bl_idname = 'cme.assign_material'
     bl_label = 'Assign Material to Selected Objects'
@@ -417,6 +433,7 @@ class CME_OT_assign_material(Operator):
     target_uid: bpy.props.StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
     target_name: bpy.props.StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
     dialog_pending: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    linked: BoolProperty(default=False, options={'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
@@ -428,6 +445,8 @@ class CME_OT_assign_material(Operator):
         self.target_uid = str(mat.session_uid)
         self.target_name = mat.name
         self.dialog_pending = False
+        self.linked = self.linked or event.shift
+        if self.linked: return self.execute(context)
         if context.mode == 'OBJECT' and any(len(o.material_slots)>1 for o in context.selected_editable_objects):
             self.dialog_pending = True
             return context.window_manager.invoke_props_dialog(
@@ -456,12 +475,16 @@ class CME_OT_assign_material(Operator):
         if mat is None:
             self.report({'WARNING'}, 'Target material is no longer available')
             return {'CANCELLED'}
+        if self.linked and context.mode != 'EDIT_MESH':
+            self.report({'INFO'}, 'Select faces in Edit Mode for linked assignment, or Shift-drag onto a mesh')
+            return {'CANCELLED'}
         if context.mode == 'EDIT_MESH':
             for ob in context.objects_in_mode_unique_data:
                 if ob.type != 'MESH' or not ob.data.is_editable: continue
                 bm = bmesh.from_edit_mesh(ob.data)
                 faces = [f for f in bm.faces if f.select and not f.hide]
                 if not faces: continue
+                if self.linked: faces = _linked_faces(faces)
                 idx = next((i for i,slot in enumerate(ob.material_slots) if slot.material == mat), -1)
                 if idx < 0:
                     ob.data.materials.append(mat)
@@ -4276,7 +4299,8 @@ def filtered(scene):
         favorites = {slot.material for slot in scene.cme_favorites if slot.material}
         mats = [m for m in mats if m in favorites]
     hidden = {slot.material for slot in scene.cme_hidden_grid if slot.material}
-    return [m for m in mats if m not in hidden and q in m.name.casefold()]
+    pinned = {slot.material for slot in scene.cme_pinned if slot.material}
+    return [m for m in mats if (m not in hidden or m in pinned) and q in m.name.casefold()]
 
 
 def toggle_favorite(scene, mat):
@@ -4309,13 +4333,44 @@ def viewport_material_hit(context, region, x, y):
     return ob, mat.original if mat else ob.active_material
 
 
+def _base_mesh_hit(context, region, x, y, ob):
+    # Ray cast against original mesh topology, not evaluated polygon indices.
+    from bpy_extras import view3d_utils
+    from mathutils.bvhtree import BVHTree
+    rv = context.space_data.region_3d
+    inv = ob.matrix_world.inverted_safe()
+    origin = inv @ view3d_utils.region_2d_to_origin_3d(region, rv, (x,y))
+    direction = (inv.to_3x3() @ view3d_utils.region_2d_to_vector_3d(region, rv, (x,y))).normalized()
+    mesh = ob.data
+    tree = BVHTree.FromPolygons([v.co for v in mesh.vertices], [tuple(p.vertices) for p in mesh.polygons])
+    return tree.ray_cast(origin, direction)[2]
+
+
+def _commit_drop_history(operator, context):
+    # The persistent overlay can suppress automatic operator undo. Explicitly
+    # commit each completed drop; the drop operator itself has no UNDO flag.
+    if not context.preferences.edit.use_global_undo:
+        operator.report({'WARNING'}, 'Global Undo is disabled in Blender preferences')
+        return
+    try:
+        if bpy.ops.ed.undo_push.poll():
+            result = bpy.ops.ed.undo_push(message='CME: Drop Material')
+            if 'FINISHED' in result:
+                return
+        operator.report({'WARNING'}, 'Material changed, but Blender could not record undo')
+    except RuntimeError as exc:
+        operator.report({'WARNING'}, f'Material changed, but undo failed: {exc}')
+
+
 class CME_OT_drop_material(Operator):
     bl_idname = 'cme.drop_material'
     bl_label = 'Drop Material on Object'
-    bl_options = {'UNDO'}
+    bl_options = {'INTERNAL'}
     object_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
     material_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    face_index: IntProperty(default=-1, options={'SKIP_SAVE'})
     def invoke(self, context, event):
+        if self.face_index >= 0: return self.execute(context)
         ob = bpy.data.objects.get(self.object_name)
         if ob and len(ob.material_slots)>1:
             return context.window_manager.invoke_props_dialog(self, width=420, title='Replace All Material Slots?', confirm_text='Replace All Slots', cancel_default=True)
@@ -4328,12 +4383,39 @@ class CME_OT_drop_material(Operator):
         mat = bpy.data.materials.get(self.material_name)
         if context.mode != 'OBJECT' or not ob or not mat or not ob.is_editable or ob.hide_select or not ob.visible_get(view_layer=context.view_layer) or not hasattr(ob.data,'materials') or not ob.data.is_editable:
             return {'CANCELLED'}
+        if self.face_index >= 0:
+            if ob.type != 'MESH' or self.face_index >= len(ob.data.polygons): return {'CANCELLED'}
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(ob.data)
+                bm.faces.ensure_lookup_table()
+                seed = bm.faces[self.face_index]
+                if seed.hide: return {'CANCELLED'}
+                indices = [f.index for f in _linked_faces([seed])]
+            finally:
+                bm.free()
+            existing = next((i for i, slot in enumerate(ob.material_slots) if slot.material == mat), -1)
+            if existing >= 0 and all(ob.data.polygons[i].material_index == existing for i in indices):
+                return {'CANCELLED'}
+            if ob.data.users > 1: ob.data = ob.data.copy()
+            idx = next((i for i,slot in enumerate(ob.material_slots) if slot.material == mat), -1)
+            if idx < 0:
+                ob.data.materials.append(mat)
+                idx = len(ob.material_slots)-1
+            for i in indices: ob.data.polygons[i].material_index = idx
+            ob.data.update()
+            invalidate_materials()
+            _commit_drop_history(self, context)
+            return {'FINISHED'}
+        if len(ob.material_slots) == 1 and ob.material_slots[0].material == mat:
+            return {'CANCELLED'}
         if ob.data.users > 1: ob.data = ob.data.copy()
         if len(ob.material_slots) != 1:
             ob.data.materials.clear(); ob.data.materials.append(mat)
         ob.material_slots[0].material = mat
         ob.active_material_index = 0
         invalidate_materials()
+        _commit_drop_history(self, context)
         return {'FINISHED'}
 
 
@@ -4436,7 +4518,7 @@ def draw_editor(layout, context):
     layout.prop(scene, 'cme_text_tiles')
     layout.prop(scene,'cme_preview_size',text='Preview Size')
     layout.prop(scene,'cme_delayed_preview',text='Delayed Preview')
-    layout.prop(scene,'cme_rows',text='Rows per Page')
+    layout.prop(scene,'cme_rows',text='Sidebar Rows per Page')
     layout.prop(scene, 'cme_auto_select_users', text='Auto Select Users')
     layout.prop(scene, 'cme_follow_objects', text='Follow Object Selection')
     if scene.cme_auto_select_users and context.mode != 'OBJECT':
@@ -4448,7 +4530,7 @@ def draw_editor(layout, context):
     r = layout.row(align=True); action(r,'ALL','Select All'); action(r,'NONE','Deselect All')
     layout.label(text=f'{len(selected(scene))} selected · Ctrl-click / Shift-click')
     row = layout.row(align=True)
-    row.prop(scene,'cme_columns',text='Columns')
+    row.prop(scene,'cme_columns',text='Sidebar Columns')
     row.label(text=f'{len(mats)} materials')
     # Native template_icon scales the actual thumbnail, unlike operator icons.
     # Explicit rows and equal-width columns keep previews centered and honor Columns.
@@ -4588,6 +4670,7 @@ def _grid_drag_position(w,h,width,height,left,bottom,previous):
     dx,dy = max(0,w-width),max(0,h-height)
     return (max(0.0,min(1.0,left/dx)) if dx else previous[0],
             max(0.0,min(1.0,bottom/dy)) if dy else previous[1])
+_SLOT_BG = (35/255, 36/255, 38/255)
 _sphere_light = {}
 def _fallback_sphere(color, size=192):
     import numpy as np
@@ -4602,7 +4685,7 @@ def _fallback_sphere(color, size=192):
     mask, light, spec = _sphere_light[size]
     pixels = np.ones((size,size,4),dtype=np.float32)
     rgb = np.clip(np.asarray(color,dtype=np.float32),0,1)**.4545
-    pixels[:,:,:3] = np.where(mask[...,None],np.clip(rgb*light+spec,0,1),.035)
+    pixels[:,:,:3] = np.where(mask[...,None],np.clip(rgb*light+spec,0,1),_SLOT_BG)
     return pixels.ravel().tolist()
 
 # Session-wide CPU cache and bounded GPU cache scoped to the owning window.
@@ -4618,7 +4701,7 @@ def _opaque_preview_pixels(pixels):
     import numpy as np
     rgba = np.asarray(pixels, dtype=np.float32).reshape(-1, 4).copy()
     alpha = np.clip(rgba[:, 3:4], 0.0, 1.0)
-    rgba[:, :3] = rgba[:, :3] * alpha + 0.05 * (1.0 - alpha)
+    rgba[:, :3] = rgba[:, :3] * alpha + np.asarray(_SLOT_BG, dtype=np.float32) * (1.0 - alpha)
     rgba[:, 3] = 1.0
     return rgba.ravel().tolist()
 
@@ -4988,6 +5071,7 @@ class _GridRuntime:
         self.redraw()
 
     def history_prepare(self):
+        self.cancel_pending_edits()
         self.history_suspended = True
         self.scene = self.area = self.region = self.window = self.wm = None
         self.cache.clear(); self.retry.clear(); self.requested.clear(); self.fallback.clear()
@@ -5030,6 +5114,7 @@ class _GridRuntime:
 
     def close(self, redraw=False):
         if self.closed: return
+        self.cancel_pending_edits()
         self.closed = True
         from . import bake_ao
         bake_ao.restore_viewport_preview(owner=self)
@@ -5060,6 +5145,48 @@ class _GridRuntime:
                                    self.region_key, self.area_type, self.wm_key)
             if live is not None: live[2].tag_redraw()
 
+    def queue_edit(self, operator, execution='EXEC_DEFAULT', *, reveal_new=False, **kwargs):
+        # Execute outside the long-lived overlay modal callback. Explicitly enable
+        # native operator undo; never add a second manual undo_push for the same edit.
+        pending = getattr(self, '_pending_edits', None)
+        if pending is None:
+            pending = self._pending_edits = set()
+        def run():
+            pending.discard(run)
+            if self.closed or self.history_suspended or _history_in_progress:
+                return None
+            live = self.live_context()
+            if live is None or live[1].scene.name_full != self.scene_name:
+                return None
+            _, win, area, region = live
+            try:
+                with bpy.context.temp_override(window=win, area=area, region=region):
+                    op = getattr(bpy.ops.cme, operator)
+                    if not op.poll():
+                        return None
+                    result = op(execution, True, **kwargs)
+                    if 'FINISHED' in result and reveal_new:
+                        scene = win.scene
+                        scene.cme_filter = 'ALL'
+                        scene.cme_search = ''
+                        mats = filtered(scene)
+                        active = material(scene)
+                        if active in mats:
+                            scene.cme_page = mats.index(active) // max(1, self.capacity)
+                self.redraw()
+            except (RuntimeError, ReferenceError, TypeError) as exc:
+                print(f'Compact Material Editor {operator}: {exc}')
+            return None
+        bpy.app.timers.register(run, first_interval=0.0)
+        pending.add(run)
+
+    def cancel_pending_edits(self):
+        pending = getattr(self, "_pending_edits", set())
+        for callback in tuple(pending):
+            if bpy.app.timers.is_registered(callback):
+                bpy.app.timers.unregister(callback)
+        pending.clear()
+
     def modal(self, context, event):
         if self.closed or self.handle is None: return {'CANCELLED'}
         if self.history_suspended: return {'PASS_THROUGH'}
@@ -5077,6 +5204,45 @@ class _GridRuntime:
             return {'PASS_THROUGH'}
         if context.scene != self.scene:
             self.close(); return {'CANCELLED'}
+        if event.type == 'Z' and (event.ctrl or event.oskey) and not event.alt:
+            self.search_editing = False
+            return {'PASS_THROUGH'}
+        # Capture text only while the toolbar search field has focus.
+        if getattr(self, 'search_editing', False):
+            if event.type == 'WINDOW_DEACTIVATE':
+                self.search_editing = False
+            elif event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+                x, y = event.mouse_x-self.region.x, event.mouse_y-self.region.y
+                bounds = self.preview_size_bounds.get('SEARCH')
+                if bounds and bounds[0] <= x < bounds[2] and bounds[1] <= y <= bounds[3]:
+                    self.search_select_all = True
+                    return {'RUNNING_MODAL'}
+                self.search_editing = False
+                self.redraw()
+            elif event.type not in {'TIMER', 'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFTMOUSE'}:
+                if event.value == 'PRESS':
+                    q = self.scene.cme_search
+                    if event.type in {'RET', 'NUMPAD_ENTER', 'ESC'}:
+                        if event.type == 'ESC':
+                            self.scene.cme_search = self.search_original
+                            self.scene.cme_page = 0
+                        self.search_editing = False
+                    elif event.ctrl and event.type == 'A':
+                        self.search_select_all = True
+                    elif event.ctrl and event.type == 'V':
+                        value = ''.join(c for c in self.wm.clipboard if c.isprintable())
+                        self.scene.cme_search = (value if self.search_select_all else q + value)[:256]
+                        self.search_select_all = False
+                    elif event.type in {'BACK_SPACE', 'DEL'}:
+                        self.scene.cme_search = '' if self.search_select_all or event.type == 'DEL' else q[:-1]
+                        self.search_select_all = False
+                    elif not event.ctrl and not event.alt and event.unicode and event.unicode.isprintable():
+                        self.scene.cme_search = (event.unicode if self.search_select_all else q + event.unicode)[:256]
+                        self.search_select_all = False
+                    if q != self.scene.cme_search:
+                        self.scene.cme_page = 0
+                    self.redraw()
+                return {'RUNNING_MODAL'}
         if event.type not in {'TIMER', 'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
             self.last_input = monotonic()
         elif event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'} and (self.drag_origin is not None or self.assign_pressed):
@@ -5164,22 +5330,22 @@ class _GridRuntime:
                 self.pending_slot_rename = None
                 name, uid = pending_rename
                 with context.temp_override(window=self.window, area=self.area, region=self.region):
-                    bpy.ops.cme.rename_slot_material('INVOKE_DEFAULT', material_name=name, material_uid=uid)
+                    self.queue_edit('rename_slot_material', 'INVOKE_DEFAULT', material_name=name, material_uid=uid)
                 return {'RUNNING_MODAL'}
             if event.type in {'LEFTMOUSE','MOUSEMOVE','INBETWEEN_MOUSEMOVE'}:
                 return {'RUNNING_MODAL'}
         if self.resize_origin is not None:
-            mx, my, left, bottom, right, top, old_size, old_pos = self.resize_origin
+            mx, my, left, bottom, right, top, old_size, old_pos, side = self.resize_origin
             if event.type in {'MOUSEMOVE','INBETWEEN_MOUSEMOVE'}:
                 self.last_input = monotonic()
                 w,h = self.region.width,self.region.height
-                # Resize only toward the bottom-right; keep the opposite corner fixed.
-                available_w = max(1, w-left)
+                # Keep the opposite top corner fixed for either grip.
+                available_w = max(1, right if side == "LEFT" else w-left)
                 available_h = max(1, top)
-                width = max(min(330,available_w), min(available_w, right-left+event.mouse_x-mx))
+                width = max(min(330,available_w), min(available_w, right-left+(mx-event.mouse_x if side == "LEFT" else event.mouse_x-mx)))
                 height = max(min(240,available_h), min(available_h, top-bottom+my-event.mouse_y))
                 self.manual_size = (width,height)
-                self.position = _grid_drag_position(w,h,width,height,left,top-height,old_pos)
+                self.position = _grid_drag_position(w,h,width,height,right-width if side == "LEFT" else left,top-height,old_pos)
                 self.redraw(); return {'RUNNING_MODAL'}
             if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
                 self.resize_origin = None
@@ -5225,20 +5391,14 @@ class _GridRuntime:
                 x,y = event.mouse_x-self.region.x,event.mouse_y-self.region.y
                 if context.area == self.area and bounds and bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]:
                     if key in {'NEW','DUPLICATE'}:
-                        bpy.ops.cme.action('EXEC_DEFAULT', action=key)
-                        self.scene.cme_filter = 'ALL'
-                        self.scene.cme_search = ''
-                        mats = filtered(self.scene)
-                        active = material(self.scene)
-                        if active in mats:
-                            self.scene.cme_page = mats.index(active) // max(1, self.capacity)
+                        self.queue_edit('action', 'EXEC_DEFAULT', action=key, reveal_new=True)
                     elif key == 'HIDE_ALL_GRID':
-                        bpy.ops.cme.action('EXEC_DEFAULT', action='HIDE_ALL_GRID')
+                        self.queue_edit('action', 'EXEC_DEFAULT', action='HIDE_ALL_GRID')
                     elif key == 'REMOVE_ALL':
                         if bpy.ops.cme.remove_all_materials.poll():
-                            bpy.ops.cme.remove_all_materials('INVOKE_DEFAULT')
+                            self.queue_edit('remove_all_materials', 'INVOKE_DEFAULT')
                     elif bpy.ops.cme.select_faces.poll():
-                        bpy.ops.cme.select_faces(deselect=(key == 'DESELECT'))
+                        self.queue_edit('select_faces', deselect=(key == 'DESELECT'))
                 self.redraw()
                 return {'RUNNING_MODAL'}
         if self.quick_pressed is not None:
@@ -5254,27 +5414,27 @@ class _GridRuntime:
                 if context.area == self.area and bounds and bounds[0]<=x<=bounds[2] and bounds[1]<=y<=bounds[3] and mat and material(self.scene)==mat and (mat.is_editable or key in {'PIN','DELETE','HIDE_GRID','VERTEX_PREVIEW','BACKFACE_CULLING','FACE_ORIENTATION'}):
                     with context.temp_override(window=self.window, area=self.area, region=self.region):
                         if key == 'PIN':
-                            bpy.ops.cme.action('EXEC_DEFAULT', action='PIN')
+                            self.queue_edit('action', 'EXEC_DEFAULT', action='PIN')
                         elif key == 'HIDE_GRID':
-                            bpy.ops.cme.action('EXEC_DEFAULT', action='HIDE_GRID')
+                            self.queue_edit('action', 'EXEC_DEFAULT', action='HIDE_GRID')
                         elif key == 'DELETE':
-                            if bpy.ops.cme.delete_material.poll(): bpy.ops.cme.delete_material('INVOKE_DEFAULT')
-                        elif key == 'VERTEX_BLEND':
-                            bpy.ops.cme.vertex_blend('INVOKE_DEFAULT')
+                            if bpy.ops.cme.delete_material.poll(): self.queue_edit('delete_material', 'INVOKE_DEFAULT')
+                        elif key in {'VERTEX_BLEND', 'VERTEX_BLEND_LABEL'}:
+                            self.queue_edit('vertex_blend', 'INVOKE_DEFAULT')
                         elif key.startswith('ORM_'):
-                            if key == 'ORM_SETTINGS': bpy.ops.cme.orm_settings('INVOKE_DEFAULT',material_name=name)
-                            elif key == 'ORM_REMOVE': bpy.ops.cme.remove_orm('EXEC_DEFAULT',material_name=name)
+                            if key == 'ORM_SETTINGS': self.queue_edit('orm_settings', 'INVOKE_DEFAULT',material_name=name)
+                            elif key == 'ORM_REMOVE': self.queue_edit('remove_orm', 'EXEC_DEFAULT',material_name=name)
                             elif key == 'ORM_OPEN': bpy.ops.cme.browse_channel_image('EXEC_DEFAULT',material_name=name,channel='ORM')
-                            elif key in {'ORM_IMAGE', 'ORM_IMAGE_LABEL'}: bpy.ops.cme.choose_channel_image('INVOKE_DEFAULT',material_name=name,channel='ORM')
+                            elif key in {'ORM_IMAGE', 'ORM_IMAGE_LABEL'}: self.queue_edit('choose_channel_image', 'INVOKE_DEFAULT',material_name=name,channel='ORM')
                         elif key.startswith('AO_'):
-                            if key == 'AO_SETTINGS': bpy.ops.cme.ao_settings('INVOKE_DEFAULT',material_name=name)
-                            elif key == 'AO_REMOVE': bpy.ops.cme.remove_ao('EXEC_DEFAULT',material_name=name)
+                            if key == 'AO_SETTINGS': self.queue_edit('ao_settings', 'INVOKE_DEFAULT',material_name=name)
+                            elif key == 'AO_REMOVE': self.queue_edit('remove_ao', 'EXEC_DEFAULT',material_name=name)
                             elif key == 'AO_OPEN': bpy.ops.cme.browse_channel_image('EXEC_DEFAULT',material_name=name,channel='AO')
-                            elif key in {'AO_IMAGE', 'AO_IMAGE_LABEL'}: bpy.ops.cme.choose_channel_image('INVOKE_DEFAULT',material_name=name,channel='AO')
+                            elif key in {'AO_IMAGE', 'AO_IMAGE_LABEL'}: self.queue_edit('choose_channel_image', 'INVOKE_DEFAULT',material_name=name,channel='AO')
                         elif key in {'VERTEX_PREVIEW','FACE_ORIENTATION','BACKFACE_CULLING'}:
                             _grid_viewport_action(self, context, key)
                         elif key in {'VIEWPORT','COLOR','SURFACE_SETTINGS','GROUP_INPUTS'}:
-                            bpy.ops.cme.quick_color('INVOKE_DEFAULT', material_name=name, channel=key)
+                            self.queue_edit('quick_color', 'INVOKE_DEFAULT', material_name=name, channel=key)
                         else:
                             action, channel = key.split(':',1)
                             node = principled(mat)
@@ -5284,11 +5444,11 @@ class _GridRuntime:
                                 bpy.ops.cme.browse_channel_image('EXEC_DEFAULT', material_name=name, node_name=images[0].name if images else '', channel=channel)
                             elif action == 'REMOVE':
                                 if sock and sock.is_linked:
-                                    bpy.ops.cme.disconnect_channel('EXEC_DEFAULT', material_name=name, channel=channel)
+                                    self.queue_edit('disconnect_channel', 'EXEC_DEFAULT', material_name=name, channel=channel)
                             elif action == 'IMAGE' and sock and (not sock.is_linked or len(images)==1):
-                                bpy.ops.cme.choose_channel_image('INVOKE_DEFAULT', material_name=name, node_name=images[0].name if images else '', channel=channel)
+                                self.queue_edit('choose_channel_image', 'INVOKE_DEFAULT', material_name=name, node_name=images[0].name if images else '', channel=channel)
                             else:
-                                bpy.ops.cme.quick_color('INVOKE_DEFAULT', material_name=name, channel=channel)
+                                self.queue_edit('quick_color', 'INVOKE_DEFAULT', material_name=name, channel=channel)
                     self.redraw()
                 return {'RUNNING_MODAL'}
             return {'PASS_THROUGH'}
@@ -5302,10 +5462,10 @@ class _GridRuntime:
             if (context.area == self.area and bounds and
                 bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]):
                 if bpy.ops.cme.assign_material.poll():
-                    bpy.ops.cme.assign_material('INVOKE_DEFAULT')
+                    self.queue_edit('assign_material', 'INVOKE_DEFAULT', linked=event.shift)
             return {'RUNNING_MODAL'}
         if self.slot_press is not None:
-            name, mx, my = self.slot_press
+            name, mx, my, start_shift = self.slot_press
             if event.type in {'ESC', 'RIGHTMOUSE', 'WINDOW_DEACTIVATE'} and (event.value == 'PRESS' or event.type == 'WINDOW_DEACTIVATE'):
                 self.slot_press = None; self.drop_drag = False
                 self.drop_cursor = None; self.drop_texture = None
@@ -5324,7 +5484,15 @@ class _GridRuntime:
                 if dragging and context.area == self.area and not (l<=x<=r and b<=y<=t):
                     ob, _ = viewport_material_hit(context,self.region,x,y)
                     if ob and hasattr(ob.data,'materials') and not ob.hide_select:
-                        bpy.ops.cme.drop_material('INVOKE_DEFAULT',object_name=ob.name,material_name=name)
+                        if event.shift or start_shift:
+                            if ob.type == 'MESH' and not any(m.show_viewport for m in ob.modifiers):
+                                index = _base_mesh_hit(context,self.region,x,y,ob)
+                                if index is not None:
+                                    self.queue_edit('drop_material', 'EXEC_DEFAULT',object_name=ob.name,material_name=name,face_index=index)
+                            else:
+                                context.window_manager.popup_menu(lambda menu, ctx: menu.layout.label(text='Linked drop requires a mesh without active modifiers'), title='Compact Material Editor', icon='INFO')
+                        else:
+                            self.queue_edit('drop_material', 'INVOKE_DEFAULT',object_name=ob.name,material_name=name)
                 self.redraw(); return {'RUNNING_MODAL'}
         if context.area != self.area: return {'PASS_THROUGH'}
         x,y = event.mouse_x-self.region.x,event.mouse_y-self.region.y
@@ -5370,7 +5538,7 @@ class _GridRuntime:
             return {'RUNNING_MODAL'}
         if event.type == 'DEL' and event.value == 'PRESS' and inside and not self.minimized:
             if bpy.ops.cme.delete_material.poll():
-                bpy.ops.cme.delete_material('INVOKE_DEFAULT')
+                self.queue_edit('delete_material', 'INVOKE_DEFAULT')
             return {'RUNNING_MODAL'}
         if event.type in {'WHEELUPMOUSE','WHEELDOWNMOUSE'} and inside and not self.minimized:
             panel = getattr(self,'custom_panel',None)
@@ -5386,8 +5554,8 @@ class _GridRuntime:
             self.redraw(); return {'RUNNING_MODAL'}
         if event.type == 'LEFTMOUSE' and event.value in {'PRESS','DOUBLE_CLICK'}:
             # Resize must win over the custom-properties and slot hit regions.
-            if inside and not self.minimized and not self.detached and x >= right-24 and y <= bottom+24:
-                self.resize_origin = (event.mouse_x,event.mouse_y,left,bottom,right,top,self.manual_size,self.position)
+            if inside and not self.minimized and not self.detached and (x <= left+24 or x >= right-24) and y <= bottom+24:
+                self.resize_origin = (event.mouse_x,event.mouse_y,left,bottom,right,top,self.manual_size,self.position,"LEFT" if x <= left+24 else "RIGHT")
                 self.last_click = None
                 self.slot_press = None
                 self.quick_pressed = None
@@ -5428,9 +5596,9 @@ class _GridRuntime:
                                 elif key in {'UP','DOWN'}:
                                     self.live_slot_offset=max(0,self.live_slot_offset+(-1 if key=='UP' else 1))
                                 elif key in {'ADD','REMOVE','CLEAR'} and bpy.ops.cme.edit_material_slot.poll():
-                                    bpy.ops.cme.edit_material_slot('EXEC_DEFAULT',action=key)
+                                    self.queue_edit('edit_material_slot', 'EXEC_DEFAULT',action=key)
                                 elif key=='ASSIGN' and bpy.ops.cme.assign_grid_slot.poll():
-                                    bpy.ops.cme.assign_grid_slot('EXEC_DEFAULT')
+                                    self.queue_edit('assign_grid_slot', 'EXEC_DEFAULT')
                         self.last_click=None
                         self.redraw(); return {'RUNNING_MODAL'}
                 for key, bounds in self.quick_bounds.items():
@@ -5457,17 +5625,17 @@ class _GridRuntime:
                                 self.eyedropper = not self.eyedropper
                         elif key == 'AUTO_SELECT_USERS':
                             self.scene.cme_auto_select_users = not self.scene.cme_auto_select_users
-                        elif key == 'OVERRIDE': bpy.ops.cme.override_material()
+                        elif key == 'OVERRIDE': self.queue_edit('override_material', )
                         elif key == 'SELECT_USERS':
                             if event.value == 'PRESS' and material(self.scene) and context.mode == 'OBJECT':
-                                bpy.ops.cme.action('EXEC_DEFAULT', action='SELECT_USERS')
+                                self.queue_edit('action', 'EXEC_DEFAULT', action='SELECT_USERS')
                                 self.object_selection_key = _object_selection_snapshot(context)[0]
                         elif key == 'ASSIGN_SLOT':
                             if event.value == 'PRESS' and bpy.ops.cme.assign_grid_slot.poll():
-                                bpy.ops.cme.assign_grid_slot('EXEC_DEFAULT')
+                                self.queue_edit('assign_grid_slot', 'EXEC_DEFAULT')
                         elif key == 'ADD_SLOT':
                             if event.value == 'PRESS' and bpy.ops.cme.edit_material_slot.poll():
-                                bpy.ops.cme.edit_material_slot('EXEC_DEFAULT', action='ADD')
+                                self.queue_edit('edit_material_slot', 'EXEC_DEFAULT', action='ADD')
                         elif key == 'STAR': toggle_favorite(self.scene,material(self.scene))
                         else:
                             self.scene.cme_filter = key; self.scene.cme_page = 0
@@ -5498,7 +5666,7 @@ class _GridRuntime:
                 self.first_draw = not self.minimized
                 self.redraw(); return {'RUNNING_MODAL'}
             if inside and self.pick_bounds and self.pick_bounds[0] <= x <= self.pick_bounds[2] and self.pick_bounds[1] <= y <= self.pick_bounds[3]:
-                bpy.ops.cme.action(action='PICK_SCENE')
+                self.queue_edit('action', action='PICK_SCENE')
                 self.redraw(); return {'RUNNING_MODAL'}
             if inside and not self.minimized:
                 for delta, bounds in getattr(self, 'preview_size_bounds', {}).items():
@@ -5518,8 +5686,10 @@ class _GridRuntime:
                                 self.scene.cme_page = 0
                                 self.preview_queue.clear()
                                 self.hover_visible = False
-                            elif delta == 'LAYOUT':
-                                bpy.ops.cme.grid_layout('INVOKE_DEFAULT')
+                            elif delta == 'SEARCH':
+                                self.search_original = self.scene.cme_search
+                                self.search_editing = True
+                                self.search_select_all = True
                             elif delta == 'DELAY':
                                 self.scene.cme_delayed_preview = not self.scene.cme_delayed_preview
                                 if not self.scene.cme_delayed_preview:
@@ -5530,7 +5700,7 @@ class _GridRuntime:
                             elif delta == 'REFRESH':
                                 bpy.ops.cme.refresh_previews('EXEC_DEFAULT', capacity=self.capacity)
                             elif delta in {'SCENE', 'PROJECT'}:
-                                bpy.ops.cme.action('EXEC_DEFAULT', action='PICK_'+delta)
+                                self.queue_edit('action', 'EXEC_DEFAULT', action='PICK_'+delta)
                             else:
                                 self.scene.cme_preview_size = max(2, min(10, self.scene.cme_preview_size + delta))
                             self.redraw()
@@ -5555,8 +5725,8 @@ class _GridRuntime:
                             auto_select_users(context)
                             if not (event.ctrl or event.shift):
                                 _follow_grid_material_in_shader(context, mat)
-                            if not (event.ctrl or event.shift) and context.mode == 'OBJECT' and self.area.type == 'VIEW_3D':
-                                self.slot_press = (name,event.mouse_x,event.mouse_y)
+                            if not event.ctrl and context.mode == 'OBJECT' and self.area.type == 'VIEW_3D':
+                                self.slot_press = (name,event.mouse_x,event.mouse_y,event.shift)
                                 self.drop_drag = False
                                 self.drop_cursor = None
                                 key = (mat.name, mat.as_pointer())
@@ -5573,14 +5743,85 @@ class _GridRuntime:
         if not self.shaders:
             self.shaders['color'] = gpu.shader.from_builtin('UNIFORM_COLOR')
             self.shaders['image'] = gpu.shader.from_builtin('IMAGE')
-        def rect(x,y,w,h,c):
+        def polygon(points, color):
             sh = self.shaders['color']
-            batch = batch_for_shader(sh,'TRI_FAN',{'pos':[(x,y),(x+w,y),(x+w,y+h),(x,y+h)]})
+            batch = batch_for_shader(sh, 'TRI_FAN', {'pos': points})
             gpu.state.blend_set('NONE')
-            sh.bind(); sh.uniform_float('color',c); batch.draw(sh)
+            sh.bind(); sh.uniform_float('color', color); batch.draw(sh)
+        def rect(x,y,w,h,c):
+            polygon([(x,y),(x+w,y),(x+w,y+h),(x,y+h)], c)
+        def rounded(x,y,w,h,c,r=7):
+            from math import sin, cos, pi
+            if w <= 0 or h <= 0: return
+            r = min(r,w/2,h/2)
+            pts = []
+            for cx,cy,start in ((x+w-r,y+r,-90),(x+w-r,y+h-r,0),(x+r,y+h-r,90),(x+r,y+r,180)):
+                pts.extend((cx+r*cos((start+i*22.5)*pi/180),cy+r*sin((start+i*22.5)*pi/180)) for i in range(5))
+            polygon(pts,c)
+        def widget(x,y,w,h,c):
+            rounded(x,y,w,h,(.32,.32,.32,1),6)
+            if w>2 and h>2: rounded(x+1,y+1,w-2,h-2,c,5)
+        def pin_icon(x,y,size=15):
+            # Diagonal pushpin, drawn as solid strokes without external assets.
+            from math import hypot
+            points = [(2,2),(6,6),(3,9),(5,11),(8,10),(11,13),(10,15),(12,17),(17,12),(15,10),(13,11),(10,8),(11,5),(9,3),(6,6)]
+            scale=size/18
+            for (ax,ay),(bx,by) in zip(points,points[1:]):
+                dx,dy=bx-ax,by-ay; length=hypot(dx,dy)
+                if not length: continue
+                nx,ny=-dy/length*.85,dx/length*.85
+                polygon([(x+(ax+nx)*scale,y+(ay+ny)*scale),(x+(bx+nx)*scale,y+(by+ny)*scale),(x+(bx-nx)*scale,y+(by-ny)*scale),(x+(ax-nx)*scale,y+(ay-ny)*scale)],(.94,.94,.94,1))
+        def action_icon(key,x,y,size=14,enabled=True):
+            from math import hypot, sin, cos, pi
+            ink = (.91,.91,.91,1) if enabled else (.49,.49,.49,1)
+            scale = size/16
+            def line(points):
+                for (ax,ay),(bx,by) in zip(points,points[1:]):
+                    dx,dy=bx-ax,by-ay; length=hypot(dx,dy)
+                    if not length: continue
+                    nx,ny=-dy/length*.75,dx/length*.75
+                    polygon([(x+(ax+nx)*scale,y+(ay+ny)*scale),(x+(bx+nx)*scale,y+(by+ny)*scale),(x+(bx-nx)*scale,y+(by-ny)*scale),(x+(ax-nx)*scale,y+(ay-ny)*scale)],ink)
+            def circle(cx,cy,r):
+                line([(cx+r*cos(i*pi/8),cy+r*sin(i*pi/8)) for i in range(17)])
+            if key in {'HIDE_GRID','HIDE_ALL_GRID','BACKFACE_CULLING'}:
+                line([(1,8),(4,11),(8,13),(12,11),(15,8),(12,5),(8,3),(4,5),(1,8)])
+                circle(8,8,2.5)
+                if key!='BACKFACE_CULLING': line([(1,1),(15,15)])
+            elif key in {'FAVORITES','STAR'}:
+                line([(8+(7 if i%2==0 else 3.2)*cos(pi/2+i*pi/5),8+(7 if i%2==0 else 3.2)*sin(pi/2+i*pi/5)) for i in range(11)])
+            elif key=='PICK':
+                line([(2,1),(3,5),(10,12),(12,10),(5,3),(2,1)])
+                line([(8,13),(13,8)]); line([(10,13),(12,15),(14,15),(15,14),(15,12),(13,10)])
+            elif key=='SELECT_USERS':
+                line([(1,5),(1,15),(15,15),(15,1),(6,1)])
+                line([(2,1),(2,9),(8,3),(5,3),(7,0)])
+            elif key=='PIN': pin_icon(x,y,size)
+            elif key in {'NEW','ADD_SLOT'}: line([(2,8),(14,8)]); line([(8,2),(8,14)])
+            elif key=='DUPLICATE':
+                line([(5,5),(15,5),(15,15),(5,15),(5,5)]); line([(11,3),(11,1),(1,1),(1,11),(3,11)])
+            elif key=='DELETE':
+                line([(3,11),(4,1),(12,1),(13,11)]); line([(1,12),(15,12)]); line([(5,12),(5,15),(11,15),(11,12)]); line([(7,3),(7,10)]); line([(10,3),(10,10)])
+            elif key=='ASSIGN': line([(1,8),(6,3),(15,13)])
+            elif key=='SURFACE_SETTINGS':
+                line([(8+(7 if i%2==0 else 5)*cos(i*pi/8),8+(7 if i%2==0 else 5)*sin(i*pi/8)) for i in range(17)]); circle(8,8,2.5)
+            elif key=='VERTEX_PREVIEW':
+                line([(8,1),(3,3),(1,8),(3,13),(8,15),(13,13),(15,9),(12,6),(9,6),(8,1)])
+                for a,b in [(5,10),(8,12),(11,10),(4,7)]: circle(a,b,.8)
+            elif key=='FACE_ORIENTATION':
+                line([(1,2),(8,15),(15,2),(1,2)]); line([(8,15),(8,2)])
         def text(x,y,t,size=13,color=(.94,.94,.94,1)):
             gpu.state.blend_set('ALPHA')
             blf.size(0,size); blf.color(0,*color); blf.position(0,x,y,0); blf.draw(0,t)
+        def toolbar_label(key,bx,by,cell_w,label,enabled=True):
+            blf.size(0,12)
+            has_icon = key in {'FAVORITES','STAR','PICK','SELECT_USERS','ADD_SLOT','NEW','ASSIGN'} and cell_w >= 24
+            reserve = 18 if has_icon else 0
+            while label and blf.dimensions(0,label)[0] > max(0,cell_w-reserve-8):
+                label = label[:-1]
+            label_w = blf.dimensions(0,label)[0] if label else 0
+            start = bx+max(2,(cell_w-label_w-reserve)/2)
+            if has_icon: action_icon(key,start,by+4,14,enabled)
+            if label: text(start+reserve,by+6,label,12,(.94,.94,.94,1) if enabled else (.49,.49,.49,1))
         first_draw = self.first_draw
         self.first_draw = False
         region_w,region_h = self.region.width,self.region.height
@@ -5626,17 +5867,10 @@ class _GridRuntime:
         grid_w = max(64, w-24)
         grid_h = max(64, h-56-header_extra-bottom_inset-extra_footer-quick_height-slot_height-prop_height)
         preferred_tile = max(64, min(int(self.scene.cme_preview_size*22+28), grid_h))
-        responsive = bool(self.manual_size or self.detached)
-        if responsive:
-            # Preview size is the desired physical tile size, not a column cap.
-            # Fit as many full tiles as possible, then distribute spare width.
-            cols = max(1, min(12, grid_w//preferred_tile))
-            tile = max(64, min(grid_w//cols, grid_h, preferred_tile*2))
-            rows = max(1, min(12, grid_h//tile))
-        else:
-            cols = max(1, min(self.scene.cme_columns, grid_w//64))
-            tile = max(64, min(preferred_tile, grid_w//cols, grid_h))
-            rows = max(1, min(self.scene.cme_rows, grid_h//tile))
+        # Always fit the overlay grid to the available space and preview size.
+        cols = max(1, min(12, grid_w//preferred_tile))
+        tile = max(64, min(grid_w//cols, grid_h, preferred_tile*2))
+        rows = max(1, min(12, grid_h//tile))
         names_only = self.scene.cme_text_tiles
         row_height = tile
         if names_only:
@@ -5659,8 +5893,8 @@ class _GridRuntime:
         w,h = region_w,region_h
         left,bottom = _grid_position(w,h,width,height,self.position)
         if self.resize_origin is not None and not self.detached:
-            _, _, anchor_left, _, _, anchor_top, _, _ = self.resize_origin
-            left = max(0, min(w-width, anchor_left))
+            _, _, anchor_left, _, anchor_right, anchor_top, _, _, side = self.resize_origin
+            left = max(0, min(w-width, anchor_right-width if side == "LEFT" else anchor_left))
             bottom = max(0, min(h-height, anchor_top-height))
         if self.detached:
             left,bottom = 4,max(4,h-height-4)
@@ -5669,6 +5903,8 @@ class _GridRuntime:
             height = 32
             left,bottom = (4,max(4,h-36)) if self.detached else _grid_position(w,h,width,height,self.position)
         self.bounds=(left,bottom,left+width,bottom+height)
+        # Center the actual tile span after manual/detached width adjustments.
+        grid_left = left + (width - draw_cols * tile) / 2
         content_left = left + 18
         content_right = left + width - 18
         content_width = content_right - content_left
@@ -5681,16 +5917,17 @@ class _GridRuntime:
             gpu.state.depth_test_set('NONE')
             gpu.state.depth_mask_set(False)
             gpu.state.blend_set('ALPHA')
-            if self.detached: rect(0,0,w,h,(24/255,24/255,24/255,1))
-            rect(left,bottom,width,height,(24/255,24/255,24/255,1))
+            if self.detached: rect(0,0,w,h,(.16,.16,.16,1))
+            rounded(left,bottom,width,height,(.32,.32,.32,1),12)
+            rounded(left+1,bottom+1,width-2,height-2,(.115,.115,.115,1),11)
             header_top = bottom+height-self.header_extra
             if self.header_extra:
-                rect(left,header_top,width,self.header_extra,(24/255,24/255,24/255,1))
+                rounded(left+2,header_top,width-4,self.header_extra-2,(.16,.16,.16,1),9)
                 text(left+12,header_top+10,'Drag to move',13)
                 version_label = 'v' + CME_VERSION
                 blf.size(0,13)
                 text(left+width-12-blf.dimensions(0,version_label)[0],header_top+10,version_label,13)
-            rect(left,header_top-32,width,32,(24/255,24/255,24/255,1))
+            rounded(left+2,header_top-32,width-4,32,(.15,.15,.15,1),6)
             count = len(mats)
             title = f'Materials ({count})' if self.header_extra else f'Materials ({count}) · v{CME_VERSION}'
             header_space = width-80
@@ -5704,17 +5941,32 @@ class _GridRuntime:
                             ('REFRESH','↻',28,False),
                             ('DELAY','Delay' if width >= 400 else 'D',45 if width >= 400 else 24,self.scene.cme_delayed_preview),
                             (1,'+',28,False),(-1,'−',28,False),
-                            ('LAYOUT',f'R{rows} C{cols}' if width >= 460 else 'RC',70 if width >= 460 else 28,False),('SHADER','',32,False),('UV','UV',32,False),('BAKE','',32,False),('TEXT_TILES','',32,names_only)]
+                            ('SEARCH','Search',120 if width >= 800 else 86 if width >= 460 else 28,False),('SHADER','',32,False),('UV','UV',32,False),('BAKE','',32,False),('TEXT_TILES','',32,names_only)]
                 if width < 440:
-                    controls = [(k, ('P' if k=='PROJECT' else 'S' if k=='SCENE' else 'RC' if k=='LAYOUT' else label), min(bw, max(18, int((width-90)/len(controls)))), on) for k,label,bw,on in controls]
+                    controls = [(k, ('P' if k=='PROJECT' else 'S' if k=='SCENE' else 'Find' if k=='SEARCH' else label), min(bw, max(18, int((width-90)/len(controls)))), on) for k,label,bw,on in controls]
                 for key,label,bw,on in controls:
                     bx=end_x-bw
                     enabled = not ((key == -1 and self.scene.cme_preview_size <= 2) or (key == 1 and self.scene.cme_preview_size >= 10))
-                    tint=(.15,.34,.57,1) if on else (.20,.22,.25,1) if enabled else (.115,.125,.14,1)
-                    rect(bx,by,bw,28,tint)
+                    tint=(.23,.40,.66,1) if on else (.29,.29,.29,1) if enabled else (.19,.19,.19,1)
+                    widget(bx,by,bw,28,tint)
                     size=16 if key in {'REFRESH',1,-1} else 11
                     blf.size(0,size)
-                    if key == 'BAKE':
+                    if key == 'SEARCH':
+                        editing = getattr(self, 'search_editing', False)
+                        q = self.scene.cme_search
+                        widget(bx,by,bw,28,(*_SLOT_BG,1))
+                        if editing:
+                            rect(bx,by,bw,1,(.35,.65,.95,1))
+                        label = q or ('Search' if bw >= 60 else 'Find')
+                        if editing and getattr(self, 'search_select_all', False) and q:
+                            rect(bx+3,by+4,bw-6,20,(.23,.40,.66,1))
+                        blf.size(0,11)
+                        if editing and not getattr(self, 'search_select_all', False):
+                            label = q + '|'
+                        while len(label)>1 and blf.dimensions(0,label)[0]>bw-8:
+                            label = label[1:] if editing else label[:-1]
+                        text(bx+4,by+8,label,11)
+                    elif key == 'BAKE':
                         # Oven silhouette fitted to the actual button width.
                         ink = (.94,.76,.35,1)
                         cx, cy = bx+bw/2, by+14
@@ -5771,9 +6023,9 @@ class _GridRuntime:
             while title and blf.dimensions(0,title)[0] > header_space: title = title[:-1]
             text(left+10,header_top-22,title,14)
             # Close button shares the exact bounds used by the mouse handler.
-            rect(left+width-32,header_top-32,32,32,(0.28,0.16,0.16,1))
+            widget(left+width-31,header_top-30,29,28,(.29,.19,.19,1))
             text(left+width-22,header_top-22,'×',18)
-            rect(left+width-64,header_top-32,32,32,(.20,.22,.25,1))
+            widget(left+width-63,header_top-30,29,28,(.29,.29,.29,1))
             text(left+width-54,header_top-22,'+' if self.minimized else '−',18)
             if self.minimized: return
             # Reserve the same content inset at the bottom as on both sides.
@@ -5781,11 +6033,11 @@ class _GridRuntime:
             height -= bottom_inset
             if prop_height:
                 py = bottom
-                rect(left+4,py+3,width-8,prop_height-6,(24/255,24/255,24/255,1))
+                widget(left+4,py+3,width-8,prop_height-6,(.18,.18,.18,1))
                 keys = _material_custom_keys(active)
                 self.custom_panel = (left,py,left+width,py+prop_height)
                 title = 'Custom Properties' + (f' ({len(keys)})' if active else '')
-                rect(content_left,py+prop_height-25,content_width,21,(.29,.24,.40,1))
+                widget(content_left,py+prop_height-25,content_width,21,(.24,.24,.24,1))
                 text(content_left+4,py+prop_height-19,title+'  |  Edit / Add / Remove',12)
                 if active: self.custom_button = (content_left,py+prop_height-25,content_right,py+prop_height-4)
                 if prop_height > 28:
@@ -5811,9 +6063,9 @@ class _GridRuntime:
                 ob = _slot_object(bpy.context)
                 self.live_slot_object = ob.as_pointer() if ob else None
                 self.live_slot_panel = (left,sy,left+width,sy+slot_height)
-                rect(left+4,sy+3,width-8,slot_height-6,(24/255,24/255,24/255,1))
+                widget(left+4,sy+3,width-8,slot_height-6,(.18,.18,.18,1))
                 def slot_button(key,x,y,bw,label,on=False,enabled=True):
-                    rect(x,y,bw,21,(.15,.34,.57,1) if on else ((.36,.19,.21,1) if key=='CLEAR' else (.20,.22,.25,1)) if enabled else (.115,.125,.14,1))
+                    widget(x,y,bw,21,(.23,.40,.66,1) if on else ((.36,.19,.21,1) if key=='CLEAR' else (.29,.29,.29,1)) if enabled else (.19,.19,.19,1))
                     blf.size(0,12)
                     while len(label)>1 and blf.dimensions(0,label)[0]>bw-8: label=label[:-1]
                     text(x+4,y+6,label,12)
@@ -5853,7 +6105,7 @@ class _GridRuntime:
                 height -= slot_height
             if quick_height:
                 qy = bottom
-                rect(left+4,qy+3,width-8,quick_height-6,(24/255,24/255,24/255,1))
+                widget(left+4,qy+3,width-8,quick_height-6,(.18,.18,.18,1))
                 def fit_label(label, space):
                     blf.size(0,13)
                     if len(label) <= 1 or blf.dimensions(0,label)[0] <= space:
@@ -5864,18 +6116,21 @@ class _GridRuntime:
                         if blf.dimensions(0,label[:mid])[0] <= space: lo = mid
                         else: hi = mid-1
                     return label[:lo]
-                def quick_button(key, x, y, bw, label, tint=(.20,.22,.25,1), enabled=True):
+                def quick_button(key, x, y, bw, label, tint=(.29,.29,.29,1), enabled=True):
                     if bw < 5: return
-                    channel_label = key.startswith('VALUE:') or key in {'AO_IMAGE_LABEL','ORM_IMAGE_LABEL'}
+                    channel_label = key.startswith('VALUE:') or key in {'AO_IMAGE_LABEL','ORM_IMAGE_LABEL','VERTEX_BLEND_LABEL'}
                     # Keep channel identity visible even for unsupported shader trees.
                     # Disabled controls remain non-interactive and use muted text.
-                    fill = tint if enabled or channel_label else (.16,.18,.21,1)
+                    fill = tint if enabled or channel_label else (.18,.18,.18,1)
                     if channel_label and not enabled:
                         fill = tuple(v*.80 for v in tint[:3]) + (1,)
-                    rect(x,y,bw,21,fill)
+                    widget(x,y,bw,21,fill)
                     if channel_label:
-                        rect(x,y,3,21,tuple(min(1,v*1.65) for v in tint[:3])+(1,))
-                    text(x+(7 if channel_label else 5),y+5,fit_label(label,bw-(13 if channel_label else 10)),13, (.97,.98,1,1) if enabled else (.76,.80,.85,1))
+                        rounded(x+1,y+2,4,17,tuple(min(1,v*1.65) for v in tint[:3])+(1,),2)
+                    has_icon = key in {'SURFACE_SETTINGS','VERTEX_PREVIEW','BACKFACE_CULLING','FACE_ORIENTATION'} and bw>=30
+                    offset = 23 if has_icon else 7 if channel_label else 5
+                    if has_icon: action_icon(key,x+5,y+4,13,enabled)
+                    text(x+offset,y+5,fit_label(label,bw-offset-5),13, (.97,.98,1,1) if enabled else (.76,.80,.85,1))
                     if enabled: self.quick_bounds[key]=(x,y,x+bw,y+21)
                 if active:
                     editable = bool(active.is_editable)
@@ -5892,7 +6147,7 @@ class _GridRuntime:
                     half = (content_width-4)//2
                     channel_tints = {'Base Color':(.32,.33,.36,1), 'Normal':(.20,.33,.56,1), 'Roughness':(.43,.34,.17,1), 'Metallic':(.32,.36,.45,1), 'Alpha':(.35,.25,.49,1), 'Emission Color':(.48,.27,.15,1), 'Ambient Occlusion':(.39,.30,.17,1), 'ORM Packed':(.20,.40,.30,1), 'Displacement':(.25,.39,.43,1), 'Subsurface Weight':(.47,.25,.34,1)}
                     def swatch(key, x, label, value, enabled):
-                        swatch_tint = (.22,.22,.22,1) if key=='VIEWPORT' else channel_tints.get('Base Color', (.20,.22,.25,1))
+                        swatch_tint = (.22,.22,.22,1) if key=='VIEWPORT' else channel_tints.get('Base Color', (.29,.29,.29,1))
                         quick_button(key,x,qy+224+quick_shift,content_right-x if key=='COLOR' else half,label,tint=swatch_tint,enabled=enabled)
                         if value is not None and half>=85:
                             rgb=tuple(max(0.,min(1.,float(v)))**(1/2.2) for v in value[:3])
@@ -5950,11 +6205,11 @@ class _GridRuntime:
                             label = 'Emission' + (f' {strength.default_value:.2f}' if strength and not strength.is_linked else '')
                         if group_channels.get(channel):
                             label = channel if channel != 'Emission Color' else 'Emission'
-                        quick_button('VALUE:'+channel,content_left,y,value_w,label,tint=channel_tints.get(channel, (.20,.22,.25,1)),enabled=editable and sock is not None)
+                        quick_button('VALUE:'+channel,content_left,y,value_w,label,tint=channel_tints.get(channel, (.29,.29,.29,1)),enabled=editable and sock is not None)
                         if groups and channel != 'Displacement' and (group_channels.get(channel) or not node):
                             matches = group_channels.get(channel, ())
                             if matches:
-                                quick_button('VALUE:'+channel,content_left,y,value_w,label,tint=channel_tints.get(channel, (.20,.22,.25,1)),enabled=editable)
+                                quick_button('VALUE:'+channel,content_left,y,value_w,label,tint=channel_tints.get(channel, (.29,.29,.29,1)),enabled=editable)
                                 quick_button('VALUE:'+channel,content_left+4+value_w,y,label_w+open_w+remove_w+8, ' / '.join(inp.name for inp in matches),enabled=editable)
                                 # One bound per key: cover both label and input area.
                                 if editable: self.quick_bounds['VALUE:'+channel]=(content_left,y,content_left+4+value_w+label_w+open_w+remove_w+8,y+21)
@@ -6008,7 +6263,10 @@ class _GridRuntime:
                     quick_button('ORM_SETTINGS',x,y,settings_w,settings_label,enabled=editable and tex is not None)
                     x += settings_w+4
                     quick_button('ORM_REMOVE',x,y,remove_w,'X',enabled=editable and tex is not None)
-                    quick_button('VERTEX_BLEND',content_left,qy+6+row_shift,content_width,('Edit Vertex Paint Blend' if active.get('cme_vertex_blend_mode') else '+ Vertex Paint Blend (RGB / Alpha)'),tint=(.25,.22,.35,1),enabled=True)
+                    y = qy+6+row_shift
+                    quick_button('VERTEX_BLEND_LABEL',content_left,y,value_w,'Vert Paint RGBA',tint=(.25,.22,.35,1),enabled=editable)
+                    x = content_left+value_w+4
+                    quick_button('VERTEX_BLEND',x,y,content_right-x,'Edit Blend' if active.get('cme_vertex_blend_mode') else 'Configure Blend',enabled=editable)
                     from . import bake_ao
                     target = _grid_target_viewport(self)
                     view = target[2] if target else None
@@ -6020,7 +6278,7 @@ class _GridRuntime:
                     bw = max(1,(content_width-12)//4)
                     for i,(key,label,short,on,enabled) in enumerate(buttons):
                         status = '' if i==0 else (': On' if on else ': Off')
-                        quick_button(key,content_left+i*(bw+4),qy+6,content_right-(content_left+i*(bw+4)) if i==3 else bw,fit_label((label if bw>=135 else short)+status,bw-8),tint=(.29,.34,.43,1) if i==0 else (.15,.34,.57,1) if on else (.20,.22,.25,1),enabled=enabled)
+                        quick_button(key,content_left+i*(bw+4),qy+6,content_right-(content_left+i*(bw+4)) if i==3 else bw,fit_label((label if bw>=135 else short)+status,bw-8),tint=(.29,.34,.43,1) if i==0 else (.23,.40,.66,1) if on else (.29,.29,.29,1),enabled=enabled)
                 else:
                     text(content_left+1,qy+43,fit_label('Select a material to edit its color and texture',content_width-8),12)
                 bottom += quick_height
@@ -6031,17 +6289,16 @@ class _GridRuntime:
             bx = content_left + status_w
             end = content_right
             gap = 4
-            actions = [('NEW','+ New',(.18,.28,.42,1),True), ('DUPLICATE','Duplicate',(.24,.36,.48,1),bool(active))]
+            actions = [('DUPLICATE','Duplicate',(.24,.36,.48,1),bool(active))]
             if object_controls: actions.append(('REMOVE_ALL','Clear All Slots',(.36,.19,.21,1),True))
             targets = set(selected(self.scene) or ([active] if active else []))
             pinned_now = {slot.material for slot in self.scene.cme_pinned if slot.material}
             actions += [('PIN','Unpin' if targets and targets <= pinned_now else 'Pin',(.28,.25,.19,1),bool(active and active.is_editable)),
                         ('HIDE_GRID','Hide Slot',(.29,.32,.40,1),bool(targets)),
                         ('HIDE_ALL_GRID','Hide All',(.23,.24,.31,1),True),
-                        ('DELETE','Delete',(.43,.19,.21,1),object_controls and any(deletable(m) for m in targets)),
-                        ('ASSIGN','Assign',(.18,.42,.24,1),True)]
+                        ('DELETE','Delete',(.43,.19,.21,1),object_controls and any(deletable(m) for m in targets))]
             # Swap creation and visibility button positions, retaining their original actions.
-            order = {'HIDE_GRID': 0, 'HIDE_ALL_GRID': 1, 'REMOVE_ALL': 2, 'PIN': 3, 'NEW': 4, 'DUPLICATE': 5, 'DELETE': 6, 'ASSIGN': 7}
+            order = {'HIDE_GRID': 0, 'ADD_SLOT': 1, 'HIDE_ALL_GRID': 2, 'REMOVE_ALL': 3, 'PIN': 4, 'NEW': 5, 'DUPLICATE': 6, 'DELETE': 7, 'ASSIGN': 8}
             actions.sort(key=lambda item: order[item[0]])
             available = max(0,end-bx-gap*(len(actions)-1))
             weights = [2 if key=='REMOVE_ALL' else 1 for key,_,_,_ in actions]
@@ -6050,23 +6307,32 @@ class _GridRuntime:
                 bw = end-bx if i==len(actions)-1 else available*weights[i]//total_weight
                 if bw > 5:
                     bounds=(bx,bottom+2,bx+bw,bottom+23)
-                    rect(bx,bottom+2,bw,21,tint if enabled else (.115,.125,.14,1))
+                    tint = (.24,.24,.24,1) if key not in {'DELETE','ASSIGN','REMOVE_ALL','ADD_SLOT'} else (.23,.40,.66,1) if key=='ASSIGN' else (.18,.38,.24,1) if key=='ADD_SLOT' else (.36,.19,.21,1)
+                    widget(bx,bottom+2,bw,21,tint if enabled else (.19,.19,.19,1))
                     blf.size(0,12)
                     if key=='REMOVE_ALL' and blf.dimensions(0,label)[0]>bw-6: label='Clear Slots'
                     if key=='NEW' and blf.dimensions(0,label)[0]>bw-6: label='New'
-                    if blf.dimensions(0,label)[0]>bw-6: label={'NEW':'+','DUPLICATE':'Copy','REMOVE_ALL':'Clear','PIN':'Pin','DELETE':'Del','HIDE_GRID':'Hide','HIDE_ALL_GRID':'Hide All','ASSIGN':'Apply'}.get(key,label)
-                    while len(label)>1 and blf.dimensions(0,label)[0]>bw-6: label=label[:-1]
-                    text(bx+max(2,(bw-blf.dimensions(0,label)[0])/2),bottom+8,label,12)
+                    if blf.dimensions(0,label)[0]>bw-6: label={'NEW':'+','ADD_SLOT':'Slot','DUPLICATE':'Copy','REMOVE_ALL':'Clear','PIN':'Pin','DELETE':'Del','HIDE_GRID':'Hide','HIDE_ALL_GRID':'Hide All','ASSIGN':'Apply'}.get(key,label)
+                    icon_space = 18 if key!='REMOVE_ALL' and bw>=30 else 0
+                    if key=='NEW': label='New'
+                    while len(label)>1 and blf.dimensions(0,label)[0]>bw-6-icon_space: label=label[:-1]
+                    if blf.dimensions(0,label)[0]>bw-6-icon_space: label=''
+                    start = bx+max(2,(bw-blf.dimensions(0,label)[0]-icon_space)/2)
+                    if icon_space: action_icon(key,start,bottom+5,14,enabled)
+                    text(start+icon_space,bottom+8,label,12)
                     if enabled:
-                        if key=='ASSIGN': self.assign_bounds=bounds
+                        if key=='ADD_SLOT': self.tool_bounds[key]=bounds
+                        elif key=='ASSIGN': self.assign_bounds=bounds
                         elif key in {'REMOVE_ALL','NEW','DUPLICATE','HIDE_ALL_GRID'}: self.face_bounds[key]=bounds
                         else: self.quick_bounds[key]=bounds
                 bx += bw+gap
-            # Single visible grip at the actual outer bottom-right corner.
-            _, grip_y, grip_x, _ = self.bounds
+            # Mirrored grips at the actual outer bottom corners.
+            grip_left, grip_y, grip_x, _ = self.bounds
             if not self.detached:
-                rect(grip_x-24,grip_y,24,24,(.34,.34,.34,1))
+                rounded(grip_x-24,grip_y+2,22,22,(.24,.24,.24,1),6)
                 text(grip_x-19,grip_y+5,'↘',16)
+                rounded(grip_left+2,grip_y+2,22,22,(.24,.24,.24,1),6)
+                text(grip_left+7,grip_y+5,'↙',16)
             status=f'{page+1}/{max(1,(len(mats)+self.capacity-1)//self.capacity)} · {len(selected(self.scene))} sel.'
             blf.size(0,12)
             while len(status)>1 and blf.dimensions(0,status)[0]>status_w-4: status=status[:-1]
@@ -6079,7 +6345,7 @@ class _GridRuntime:
                     bx = content_left+i*(half+4); by = bottom+26
                     face_w = content_right-bx if i==1 else half
                     self.face_bounds[key] = (bx,by,bx+face_w,by+22)
-                    rect(bx,by,face_w,22,(.20,.22,.25,1))
+                    widget(bx,by,face_w,22,(.29,.29,.29,1))
                     blf.size(0,12)
                     if blf.dimensions(0,label)[0] > half-6: label = 'Select' if i == 0 else 'Deselect'
                     text(bx+max(2,(half-blf.dimensions(0,label)[0])/2),by+6,label,12)
@@ -6097,24 +6363,24 @@ class _GridRuntime:
                 cell_w=content_right-bx if i==len(labels)-1 else tw-2
                 self.tool_bounds[key]=(bx,tools_y,bx+cell_w,tools_y+22)
                 on = key == self.scene.cme_filter or (key=='PICK' and self.eyedropper) or (key=='OVERRIDE' and bool(bpy.context.view_layer.material_override)) or (key=='STAR' and starred) or (key=='AUTO_SELECT_USERS' and self.scene.cme_auto_select_users)
-                rect(bx,tools_y,cell_w,22,(.15,.34,.57,1) if on else (.20,.22,.25,1))
-                blf.size(0,12)
-                while len(label)>1 and blf.dimensions(0,label)[0]>tw-6: label=label[:-1]
-                text(bx+3,tools_y+6,label,12)
-            extra = [('OVERRIDE','Material Override'), ('ASSIGN_SLOT','Assign to Slot'), ('ADD_SLOT','+ New Slot'), ('SELECT_USERS','Select Users')]
-            step = (content_width+2)//len(extra)
-            extra_tints = {'OVERRIDE':(.20,.30,.56,1), 'ASSIGN_SLOT':(.28,.25,.20,1), 'ADD_SLOT':(.18,.38,.24,1), 'SYNC':(.28,.24,.44,1), 'SELECT_USERS':(.22,.38,.48,1)}
+                widget(bx,tools_y,cell_w,22,(.23,.40,.66,1) if on else (.29,.29,.29,1))
+                toolbar_label(key,bx,tools_y,cell_w,label)
+            extra = [('NEW','New Material'), ('ASSIGN','Assign to Selected'), ('ADD_SLOT','New Slot'), ('ASSIGN_SLOT','Assign to Slot'), ('SELECT_USERS','Select Users')]
+            row_gap = 4
+            row_available = content_width-row_gap*(len(extra)-1)
+            extra_tints = {'ASSIGN':(.23,.40,.66,1), 'NEW':(.18,.38,.24,1), 'OVERRIDE':(.20,.30,.56,1), 'ASSIGN_SLOT':(.28,.25,.20,1), 'ADD_SLOT':(.18,.38,.24,1), 'SYNC':(.28,.24,.44,1), 'SELECT_USERS':(.22,.38,.48,1)}
             for i,(key,label) in enumerate(extra):
-                bx=content_left+i*step; by=tools_y-26
-                cell_w=content_right-bx if i==len(extra)-1 else step-2
+                bx=content_left+i*row_gap+row_available*i//len(extra); by=tools_y-26
+                cell_w=row_available*(i+1)//len(extra)-row_available*i//len(extra)
                 enabled = (bpy.ops.cme.edit_material_slot.poll() if key == 'ADD_SLOT' else bpy.ops.cme.assign_grid_slot.poll() if key == 'ASSIGN_SLOT' else bool(material(self.scene) and bpy.context.mode == 'OBJECT') if key == 'SELECT_USERS' else True)
-                if enabled: self.tool_bounds[key]=(bx,by,bx+cell_w,by+22)
+                if enabled:
+                    if key == 'NEW': self.face_bounds[key]=(bx,by,bx+cell_w,by+22)
+                    elif key == 'ASSIGN': self.assign_bounds=(bx,by,bx+cell_w,by+22)
+                    else: self.tool_bounds[key]=(bx,by,bx+cell_w,by+22)
                 on = key=='OVERRIDE' and bool(bpy.context.view_layer.material_override)
-                tint = (.50,.27,.68,1) if on else extra_tints.get(key, (.20,.22,.25,1))
-                rect(bx,by,cell_w,22,tint if enabled else (.115,.125,.14,1))
-                blf.size(0,12)
-                while len(label)>1 and blf.dimensions(0,label)[0]>step-10: label=label[:-1]
-                text(bx+4,by+6,label,12)
+                tint = (.50,.27,.68,1) if on else extra_tints.get(key, (.29,.29,.29,1))
+                widget(bx,by,cell_w,22,tint if enabled else (.19,.19,.19,1))
+                toolbar_label(key,bx,by,cell_w,label,enabled)
             if self.eyedropper or self.drop_drag:
                 text(left+8,header_top-47,'Click viewport to pick' if self.eyedropper else 'Drop on a viewport object',12)
             pinned = {slot.material for slot in self.scene.cme_pinned if slot.material}
@@ -6158,16 +6424,16 @@ class _GridRuntime:
                         # Fade only empty placeholders toward the dark preview background.
                         for k in range(0, len(pixels), 4):
                             for c in range(3):
-                                pixels[k+c] = .012 + max(0.0, pixels[k+c] - .035) * .075
+                                pixels[k+c] = _SLOT_BG[c] + max(0.0, pixels[k+c] - _SLOT_BG[c]) * .70
                         buf = gpu.types.Buffer('FLOAT', len(pixels), pixels)
                         empty_texture = gpu.types.GPUTexture((96,96), format='RGBA16F', data=buf)
                         self.shaders['empty_slot_texture'] = empty_texture
                 except (RuntimeError, ValueError, TypeError, AttributeError):
                     pass
             for i in range(len(visible), self.capacity):
-                x = left+8+(i%cols)*tile
+                x = grid_left+(i%cols)*tile
                 y = header_top-32-(i//cols+1)*row_height
-                rect(x+3,y+3,tile-6,row_height-6,(.085,.085,.085,1))
+                widget(x+3,y+3,tile-6,row_height-6,(*_SLOT_BG,1))
                 if empty_texture is not None:
                     side = tile-32
                     a,b = x+(tile-side)/2,y+24
@@ -6175,21 +6441,25 @@ class _GridRuntime:
                     batch = batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+side,b),(a+side,b+side),(a,b+side)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
                     gpu.state.blend_set('NONE')
                     sh.bind(); sh.uniform_sampler('image',empty_texture); batch.draw(sh)
-                text(x+8,y+8,'Empty',12,(.30,.30,.30,1))
+                text(x+8,y+8,'Empty',12,(.58,.58,.58,1))
             if names_only:
                 for i, mat in enumerate(visible):
-                    x = left+8+(i%cols)*tile
+                    x = grid_left+(i%cols)*tile
                     y = header_top-32-(i//cols+1)*row_height
-                    rect(x+2,y+2,tile-4,row_height-4,(.15,.34,.57,1) if mat in sel or mat == active else (.20,.22,.25,1))
-                    label = ('P  ' if mat in pinned else '') + ('*  ' if mat in favorites else '') + mat.name
+                    widget(x+2,y+2,tile-4,row_height-4,(.23,.40,.66,1) if mat in sel or mat == active else (*_SLOT_BG,1))
+                    label = ('*  ' if mat in favorites else '') + mat.name
+                    if mat in pinned: pin_icon(x+5,y+5,14)
+                    label_offset = 23 if mat in pinned else 8
                     blf.size(0,13)
-                    while len(label)>1 and blf.dimensions(0,label)[0]>tile-16: label=label[:-1]
-                    text(x+8,y+9,label,13)
+                    while len(label)>1 and blf.dimensions(0,label)[0]>tile-label_offset-8: label=label[:-1]
+                    text(x+label_offset,y+9,label,13)
                     self.hit.append((x,y,x+tile,y+row_height,mat.name))
                 draw_order = []
             for i,mat in draw_order:
-                x=left+8+(i%cols)*tile; y=header_top-32-(i//cols+1)*tile
-                rect(x+3,y+3,tile-6,tile-6,(.15,.34,.57,1) if mat in sel else (.15,.17,.20,1))
+                x=grid_left+(i%cols)*tile; y=header_top-32-(i//cols+1)*tile
+                rounded(x+3,y+3,tile-6,tile-6,(.32,.57,.95,1) if mat in sel else (.30,.30,.30,1),9)
+                rounded(x+5,y+5,tile-10,tile-10,(*_SLOT_BG,1),7)
+                if mat in sel: rounded(x+5,y+5,tile-10,19,(.23,.40,.66,1),5)
                 key = (mat.name, mat.as_pointer())
                 tex=self.cache.get(key)
                 identity = _preview_identity(mat)
@@ -6330,7 +6600,7 @@ class _GridRuntime:
                 if tex:
                     texture, pw, ph = tex
                     side = tile-32
-                    rect(x+(tile-side)/2, y+24, side, side, (0.05, 0.05, 0.05, 1.0))
+                    rect(x+(tile-side)/2, y+24, side, side, (*_SLOT_BG,1))
                     scale = side / max(pw, ph)
                     q, r = pw*scale, ph*scale
                     a = x+(tile-q)/2
@@ -6343,13 +6613,15 @@ class _GridRuntime:
                     elif approximate: text(x+8,y+26,'Approx.',10)
                 else:
                     text(x+8,y+tile//2,'Preview pending',12)
-                if mat in pinned: text(x+8,y+tile-18,'P',12)
+                if mat in pinned:
+                    rounded(x+5,y+tile-24,21,21,(.12,.12,.12,1),4)
+                    pin_icon(x+8,y+tile-21,15)
                 if mat in favorites: text(x+tile-18,y+tile-18,'*',15)
                 name=mat.name
                 blf.size(0,12)
                 while len(name)>1 and blf.dimensions(0,name)[0]>tile-16: name=name[:-1]
                 text(x+8,y+8,name,12)
-                if mat == active: rect(x+3,y+3,tile-6,3,(.35,.67,1,1))
+                if mat == active: rect(x+5,y+4,tile-10,2,(.35,.67,1,1))
                 self.hit.append((x,y,x+tile,y+tile,mat.name))
             if not names_only and self.hover_visible and self.hover_name and not self.drop_drag and not self.minimized:
                 cx,cy = self.hover_cursor
@@ -6405,7 +6677,7 @@ class _GridRuntime:
                     size = min(112, max(64, tile), w-8, h-8)
                     gx = max(4, min(w-size-4, cx+16 if cx+size+20 <= w else cx-size-16))
                     gy = max(4, min(h-size-4, cy-size-12 if cy-size-16 >= 0 else cy+16))
-                    rect(gx,gy,size,size,(.15,.34,.57,1))
+                    rect(gx,gy,size,size,(.23,.40,.66,1))
                     side = size-26
                     rect(gx+4,gy+22,size-8,side,(.05,.05,.05,1))
                     key = (mat.name, mat.as_pointer())
@@ -6634,7 +6906,7 @@ class CME_OT_detach(Operator):
 class CME_OT_grid_layout(Operator):
     bl_idname = 'cme.grid_layout'
     bl_label = 'Material Grid Layout'
-    bl_description = 'Change material thumbnail size, rows and columns'
+    bl_description = 'Change material thumbnail size; overlay rows and columns auto-fit'
 
     def invoke(self, context, event):
         return context.window_manager.invoke_popup(self, width=260)
@@ -6642,9 +6914,7 @@ class CME_OT_grid_layout(Operator):
     def draw(self, context):
         layout = self.layout
         layout.prop(context.scene, 'cme_preview_size', text='Preview Size')
-        layout.prop(context.scene, 'cme_rows', text='Rows')
-        layout.prop(context.scene, 'cme_columns', text='Columns')
-        layout.label(text='Resized windows auto-fit rows and columns', icon='INFO')
+        layout.label(text='Rows and columns auto-fit', icon='INFO')
 
     def execute(self, context):
         return {'FINISHED'}

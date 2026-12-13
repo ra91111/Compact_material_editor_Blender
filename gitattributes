@@ -1,0 +1,16 @@
+* text=auto eol=lf
+
+*.py text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.svg text eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.zip binary
+*.blend binary
+*.ico binary
+*.exr binary

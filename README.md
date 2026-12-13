@@ -1,6 +1,6 @@
 # Compact Material Editor for Blender
 
-**Version 1.0.65 · Blender 4.5.0–5.3.x (target compatibility) · GPL-3.0-or-later**
+**Version 1.0.76 · Blender 4.5.0–5.3.x (target compatibility) · GPL-3.0-or-later**
 
 A compact material management and shader editing tool inspired by the 3ds Max Compact Material Editor, designed for environment art and game development.
 

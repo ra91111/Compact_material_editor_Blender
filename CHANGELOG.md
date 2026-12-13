@@ -1,4 +1,69 @@
+## 1.0.79
+
+- Explicit native undo checkpoint after each successful viewport material drop, including linked drops. Avoid duplicate automatic undo for drop operator.
+- Pass history shortcuts through even when search is focused.
+
 # Changelog
+
+## 1.0.78 — Independent material undo
+
+- Dispatch grid edit operators outside the overlay modal callback with native undo explicitly enabled.
+- Pass native undo and redo shortcuts through while the grid is open.
+- Skip unchanged whole-object material drops.
+
+## 1.0.77 — Linked material assignment
+
+- Shift-drag onto an unmodified mesh to assign a connected island.
+- Shift-click Assign to Selected in Edit Mode to expand assignment to linked faces.
+- Move Assign to Selected next to New Material.
+
+## 1.0.76 — Dual resize grips
+
+- Add mirrored bottom-left resize grip with opposite top corner anchoring.
+
+## 1.0.75 — Material creation toolbar
+
+- Move New Material before New Slot, retaining the existing creation action.
+- Distribute the four toolbar buttons evenly with consistent gaps and outer margins.
+
+## 1.0.74 — Charcoal slots and toolbar placement
+
+- Match material card and preview backgrounds to the supplied charcoal swatch (#232426).
+- Place New Slot in the former Material Override toolbar position; retain override in the native UI.
+
+## 1.0.73 — New Slot placement
+
+- Move New Slot immediately after Hide Slot in the action row, retaining its original operator.
+
+## 1.0.72 — Toolbar icons
+
+- Add vector icons for Favorites, Star, Pick and Select Users; center toolbar labels and fit text to available width.
+
+## 1.0.71 — Centered material grid
+
+- Center occupied and empty preview tiles and name-only rows within the final window width, including manual resize and detached mode.
+
+## 1.0.70 — Rounded dark interface
+
+- Rounded window, panels, controls and preview cards.
+- Vector action and material settings icons.
+- Visible gray sphere placeholders for empty slots.
+
+## 1.0.69 — Dark overlay and persistent pins
+
+- Rounded dark-theme overlay controls and material tiles.
+- Pushpin glyph in preview and name-only grids.
+- Hide All and Hide Slot preserve pinned materials.
+
+## 1.0.67 — Responsive grid and vertex paint row
+
+- Align Vert Paint RGBA with the existing shader channel labels; both halves open the existing blend editor.
+- Automatically fit overlay rows and columns on opening and resizing, including detached windows. Native sidebar pagination settings remain separate.
+
+## 1.0.66 — Toolbar material search
+
+- Replace row/column toolbar button with live material name search. Click to type, Ctrl+A and Delete to clear, Enter to finish, Escape to cancel.
+- Preserve preview size controls and existing layout settings.
 
 ## 1.0.65 — Native keymap registration
 
