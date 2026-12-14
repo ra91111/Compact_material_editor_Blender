@@ -2012,7 +2012,7 @@ def draw_ao(layout,mat):
     box=layout.box(); box.label(text='Ambient Occlusion Texture')
     tex=_ao_tex_node(mat)
     row=box.row(align=True); row.operator_context='INVOKE_DEFAULT'
-    op=row.operator('cme.choose_channel_image',text=tex.image.name if tex and tex.image else 'Choose AO Image',icon='IMAGE_DATA'); op.material_name=mat.name; op.channel='AO'
+    op=row.operator('cme.choose_channel_image',text=tex.image.name if tex and tex.image else 'Choose Image',icon='IMAGE_DATA'); op.material_name=mat.name; op.channel='AO'
     row.operator_context='EXEC_DEFAULT'; op=row.operator('cme.browse_channel_image',text='',icon='FILEBROWSER'); op.material_name=mat.name; op.channel='AO'
     if tex:
         op=row.operator('cme.remove_ao',text='',icon='X'); op.material_name=mat.name
@@ -2025,7 +2025,7 @@ def draw_orm(layout,mat):
     box=layout.box(); box.label(text='ORM Packed Texture')
     tex=_orm_node(mat)
     row=box.row(align=True); row.operator_context='INVOKE_DEFAULT'
-    op=row.operator('cme.choose_channel_image',text=tex.image.name if tex and tex.image else 'Choose ORM Image',icon='IMAGE_DATA'); op.material_name=mat.name; op.channel='ORM'
+    op=row.operator('cme.choose_channel_image',text=tex.image.name if tex and tex.image else 'Choose Image',icon='IMAGE_DATA'); op.material_name=mat.name; op.channel='ORM'
     row.operator_context='EXEC_DEFAULT'; op=row.operator('cme.browse_channel_image',text='',icon='FILEBROWSER'); op.material_name=mat.name; op.channel='ORM'
     if tex:
         op=row.operator('cme.remove_orm',text='',icon='X'); op.material_name=mat.name
@@ -5411,7 +5411,7 @@ class _GridRuntime:
                 x,y = event.mouse_x-self.region.x,event.mouse_y-self.region.y
                 bounds = self.quick_bounds.get(key)
                 mat = bpy.data.materials.get(name)
-                if context.area == self.area and bounds and bounds[0]<=x<=bounds[2] and bounds[1]<=y<=bounds[3] and mat and material(self.scene)==mat and (mat.is_editable or key in {'PIN','DELETE','HIDE_GRID','VERTEX_PREVIEW','BACKFACE_CULLING','FACE_ORIENTATION'}):
+                if context.area == self.area and bounds and bounds[0]<=x<=bounds[2] and bounds[1]<=y<=bounds[3] and mat and material(self.scene)==mat and (mat.is_editable or key in {'PIN','DELETE','HIDE_GRID','VERTEX_PREVIEW','BACKFACE_CULLING','FACE_ORIENTATION','OVERRIDE'}):
                     with context.temp_override(window=self.window, area=self.area, region=self.region):
                         if key == 'PIN':
                             self.queue_edit('action', 'EXEC_DEFAULT', action='PIN')
@@ -5431,6 +5431,8 @@ class _GridRuntime:
                             elif key == 'AO_REMOVE': self.queue_edit('remove_ao', 'EXEC_DEFAULT',material_name=name)
                             elif key == 'AO_OPEN': bpy.ops.cme.browse_channel_image('EXEC_DEFAULT',material_name=name,channel='AO')
                             elif key in {'AO_IMAGE', 'AO_IMAGE_LABEL'}: self.queue_edit('choose_channel_image', 'INVOKE_DEFAULT',material_name=name,channel='AO')
+                        elif key == 'OVERRIDE':
+                            self.queue_edit('override_material')
                         elif key in {'VERTEX_PREVIEW','FACE_ORIENTATION','BACKFACE_CULLING'}:
                             _grid_viewport_action(self, context, key)
                         elif key in {'VIEWPORT','COLOR','SURFACE_SETTINGS','GROUP_INPUTS'}:
@@ -5604,7 +5606,7 @@ class _GridRuntime:
                 for key, bounds in self.quick_bounds.items():
                     if bounds[0]<=x<=bounds[2] and bounds[1]<=y<=bounds[3]:
                         mat = material(self.scene)
-                        if mat and (mat.is_editable or key in {'PIN','DELETE','HIDE_GRID','VERTEX_PREVIEW','BACKFACE_CULLING','FACE_ORIENTATION'}) and event.value == 'PRESS':
+                        if mat and (mat.is_editable or key in {'PIN','DELETE','HIDE_GRID','VERTEX_PREVIEW','BACKFACE_CULLING','FACE_ORIENTATION','OVERRIDE'}) and event.value == 'PRESS':
                             self.quick_pressed = (key, mat.name)
                         self.last_click = None
                         return {'RUNNING_MODAL'}
@@ -5807,6 +5809,8 @@ class _GridRuntime:
             elif key=='VERTEX_PREVIEW':
                 line([(8,1),(3,3),(1,8),(3,13),(8,15),(13,13),(15,9),(12,6),(9,6),(8,1)])
                 for a,b in [(5,10),(8,12),(11,10),(4,7)]: circle(a,b,.8)
+            elif key=='OVERRIDE':
+                circle(8,8,7); line([(8+3*cos(i*pi/8),8+7*sin(i*pi/8)) for i in range(17)]); line([(1,8),(15,8)])
             elif key=='FACE_ORIENTATION':
                 line([(1,2),(8,15),(15,2),(1,2)]); line([(8,15),(8,2)])
         def text(x,y,t,size=13,color=(.94,.94,.94,1)):
@@ -6127,7 +6131,7 @@ class _GridRuntime:
                     widget(x,y,bw,21,fill)
                     if channel_label:
                         rounded(x+1,y+2,4,17,tuple(min(1,v*1.65) for v in tint[:3])+(1,),2)
-                    has_icon = key in {'SURFACE_SETTINGS','VERTEX_PREVIEW','BACKFACE_CULLING','FACE_ORIENTATION'} and bw>=30
+                    has_icon = key in {'SURFACE_SETTINGS','VERTEX_PREVIEW','BACKFACE_CULLING','FACE_ORIENTATION','OVERRIDE'} and bw>=30
                     offset = 23 if has_icon else 7 if channel_label else 5
                     if has_icon: action_icon(key,x+5,y+4,13,enabled)
                     text(x+offset,y+5,fit_label(label,bw-offset-5),13, (.97,.98,1,1) if enabled else (.76,.80,.85,1))
@@ -6231,7 +6235,7 @@ class _GridRuntime:
                     x = content_left; y=qy+54+row_shift
                     quick_button('AO_IMAGE_LABEL',x,y,value_w,'Ambient Occlusion',tint=channel_tints['Ambient Occlusion'],enabled=editable and node is not None)
                     x += value_w+4
-                    quick_button('AO_IMAGE',x,y,image_w,ao_tex.image.name if ao_tex and ao_tex.image else 'Choose AO Image',enabled=editable and node is not None)
+                    quick_button('AO_IMAGE',x,y,image_w,ao_tex.image.name if ao_tex and ao_tex.image else 'Choose Image',enabled=editable and node is not None)
                     x += image_w+4
                     quick_button('AO_OPEN',x,y,open_w,'Open',enabled=editable and node is not None)
                     x += open_w+4
@@ -6254,7 +6258,7 @@ class _GridRuntime:
                     x = content_left; y=qy+30+row_shift
                     quick_button('ORM_IMAGE_LABEL',x,y,value_w,'ORM Packed',tint=channel_tints['ORM Packed'],enabled=editable and node is not None)
                     x += value_w+4
-                    quick_button('ORM_IMAGE',x,y,image_w,tex.image.name if tex and tex.image else 'Choose ORM Image',enabled=editable and node is not None)
+                    quick_button('ORM_IMAGE',x,y,image_w,tex.image.name if tex and tex.image else 'Choose Image',enabled=editable and node is not None)
                     x += image_w+4
                     quick_button('ORM_OPEN',x,y,open_w,'Open',enabled=editable and node is not None)
                     x += open_w+4
@@ -6272,13 +6276,14 @@ class _GridRuntime:
                     view = target[2] if target else None
                     preview_on = bake_ao.preview_active(view)
                     buttons = [('SURFACE_SETTINGS','Material Settings','Settings',False,editable),
+                               ('OVERRIDE','Material Override','Override',bool(bpy.context.view_layer.material_override),True),
                                ('VERTEX_PREVIEW','Vertex Color','VC',preview_on,view is not None),
                                ('BACKFACE_CULLING','Backface Culling','Cull',bool(view.spaces.active.shading.show_backface_culling) if view else False,view is not None),
                                ('FACE_ORIENTATION','Face Orientation','Faces',bool(view.spaces.active.overlay.show_face_orientation and view.spaces.active.overlay.show_overlays) if view else False,view is not None)]
-                    bw = max(1,(content_width-12)//4)
+                    bw = max(1,(content_width-16)//5)
                     for i,(key,label,short,on,enabled) in enumerate(buttons):
                         status = '' if i==0 else (': On' if on else ': Off')
-                        quick_button(key,content_left+i*(bw+4),qy+6,content_right-(content_left+i*(bw+4)) if i==3 else bw,fit_label((label if bw>=135 else short)+status,bw-8),tint=(.29,.34,.43,1) if i==0 else (.23,.40,.66,1) if on else (.29,.29,.29,1),enabled=enabled)
+                        quick_button(key,content_left+i*(bw+4),qy+6,content_right-(content_left+i*(bw+4)) if i==4 else bw,fit_label((label if bw>=180 else short)+status,bw-28),tint=(.29,.34,.43,1) if i==0 else (.23,.40,.66,1) if on else (.29,.29,.29,1),enabled=enabled)
                 else:
                     text(content_left+1,qy+43,fit_label('Select a material to edit its color and texture',content_width-8),12)
                 bottom += quick_height

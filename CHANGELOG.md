@@ -1,9 +1,17 @@
+# Changelog
+
+## 1.0.81
+
+- Restored Material Override toggle in Quick Edit settings with a sphere icon and active-state indication.
+
+## 1.0.80
+
+- Standardized Ambient Occlusion and ORM Packed texture picker labels to Choose Image in both interfaces.
+
 ## 1.0.79
 
 - Explicit native undo checkpoint after each successful viewport material drop, including linked drops. Avoid duplicate automatic undo for drop operator.
 - Pass history shortcuts through even when search is focused.
-
-# Changelog
 
 ## 1.0.78 — Independent material undo
 
