@@ -1,6 +1,6 @@
 # Compact Material Editor for Blender
 
-**Version 1.0.76 · Blender 4.5.0–5.3.x (target compatibility) · GPL-3.0-or-later**
+**Version 1.0.81 · Blender 4.5.0–5.3.x (target compatibility) · GPL-3.0-or-later**
 
 A compact material management and shader editing tool inspired by the 3ds Max Compact Material Editor, designed for environment art and game development.
 
@@ -56,6 +56,14 @@ The floating material grid and Baking overlay suspend during Undo/Redo, clear st
 The extension source is contained in `__init__.py`, `bake_ao.py` and `bake_displacement.py`. The installable archive must contain `blender_manifest.toml` at its root. Use Blender's official `extension build` and `extension validate` commands before publishing. Build exclusions keep compiled caches and development-only files out of the installation ZIP. The compatibility range is a target, not a claim of runtime testing on every version.
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## Repository assets
+
+- [Artwork and UI concepts](artwork/)
+- [Development screenshots](assets/screenshots/)
+- [Regression tests](tests/)
+
+Artwork and screenshots are development references, excluded from extension builds.
 
 ## License
 
