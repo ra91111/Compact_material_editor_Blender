@@ -414,10 +414,16 @@ class CME_OT_action(Operator):
 
 def _linked_faces(seeds):
     seen = set(seeds)
+    visited_vertices = set()
     pending = list(seen)
     while pending:
         face = pending.pop()
         for vert in face.verts:
+            # Visit each vertex fan once, even on high-valence/non-manifold
+            # geometry. Connectivity and hidden-face behavior are unchanged.
+            if vert in visited_vertices:
+                continue
+            visited_vertices.add(vert)
             for other in vert.link_faces:
                 if not other.hide and other not in seen:
                     seen.add(other)
@@ -4286,7 +4292,10 @@ class CME_OT_delete(Operator):
 
 def filtered(scene):
     q = scene.cme_search.casefold().strip()
-    mats = sorted(bpy.data.materials, key=lambda m: (m.name.casefold(), m.name)) if scene.cme_project_scope else scene_materials(scene)
+    # Filter before sorting in project scope: large asset libraries often
+    # contain thousands of materials but only a few matches for a search.
+    project_scope = scene.cme_project_scope
+    mats = bpy.data.materials if project_scope else scene_materials(scene)
     if scene.cme_filter == 'SELECTED':
         ctx = bpy.context
         objects = ctx.objects_in_mode if ctx.mode == 'EDIT_MESH' else ctx.selected_objects
@@ -4300,7 +4309,10 @@ def filtered(scene):
         mats = [m for m in mats if m in favorites]
     hidden = {slot.material for slot in scene.cme_hidden_grid if slot.material}
     pinned = {slot.material for slot in scene.cme_pinned if slot.material}
-    return [m for m in mats if (m not in hidden or m in pinned) and q in m.name.casefold()]
+    result = [m for m in mats if (m not in hidden or m in pinned) and (not q or q in m.name.casefold())]
+    if project_scope:
+        result.sort(key=lambda m: (m.name.casefold(), m.name))
+    return result
 
 
 def toggle_favorite(scene, mat):
@@ -4924,6 +4936,38 @@ def _grid_viewport_action(grid, context, action):
     grid.redraw()
 
 
+_DRAW_BATCH_LIMIT = 2048
+
+def _cached_draw_batch(cache, key, create, limit=_DRAW_BATCH_LIMIT):
+    batch = cache.get(key)
+    if batch is not None:
+        cache.move_to_end(key)
+        return batch
+    batch = create()
+    cache[key] = batch
+    while len(cache) > limit:
+        cache.popitem(last=False)
+    return batch
+
+
+def _fit_grid_label(label, width, measure):
+    # Binary search an approximately monotonic glyph advance rather than
+    # repeatedly measuring nearly the whole string. The final candidate is
+    # always measured; very narrow controls can render no label.
+    if not label or width <= 0:
+        return ''
+    if measure(label) <= width:
+        return label
+    lo, hi = 0, len(label) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if measure(label[:mid]) <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return label[:lo]
+
+
 class _GridRuntime:
     # Plain Python state: never retain an RNA Operator in a global registry.
     def __init__(self, context):
@@ -4952,6 +4996,7 @@ class _GridRuntime:
         self.requested = {}
         self.fallback = {}
         self.shaders = {}
+        self.draw_batches = OrderedDict()
         self.pending = False
         self.hit = []
         self.bounds = (0,0,0,0)
@@ -5077,6 +5122,7 @@ class _GridRuntime:
         self.cache.clear(); self.retry.clear(); self.requested.clear(); self.fallback.clear()
         self.preview_queue.clear(); self.preview_signatures.clear(); self.dirty_previews.clear()
         self.native_stamps.clear(); self.manual_previews.clear(); self.hit.clear()
+        self.draw_batches.clear()
         for name in ('drag_origin','resize_origin','quick_pressed','face_pressed','slot_press',
                      'drop_cursor','drop_texture','last_click','pending_slot_rename','object_selection_key',
                      'slot_state','hover_name','pick_bounds','assign_bounds','custom_material','live_slot_signature'):
@@ -5135,7 +5181,7 @@ class _GridRuntime:
                 if key[0] == self.window_key: _gpu_previews.pop(key, None)
         self.drop_texture = self.drop_cursor = None
         self.cache.clear(); self.retry.clear(); self.requested.clear()
-        self.fallback.clear(); self.shaders.clear()
+        self.fallback.clear(); self.draw_batches.clear(); self.shaders.clear()
         self.preview_queue.clear(); self.preview_signatures.clear()
         self.dirty_previews.clear(); self.native_stamps.clear(); self.manual_previews.clear()
         self.area = self.region = self.window = self.wm = self.scene = None
@@ -5745,21 +5791,33 @@ class _GridRuntime:
         if not self.shaders:
             self.shaders['color'] = gpu.shader.from_builtin('UNIFORM_COLOR')
             self.shaders['image'] = gpu.shader.from_builtin('IMAGE')
-        def polygon(points, color):
+        def draw_color_batch(key, points, color):
             sh = self.shaders['color']
-            batch = batch_for_shader(sh, 'TRI_FAN', {'pos': points})
+            batch = _cached_draw_batch(self.draw_batches, key,
+                lambda: batch_for_shader(sh, 'TRI_FAN', {'pos': points()}))
             gpu.state.blend_set('NONE')
             sh.bind(); sh.uniform_float('color', color); batch.draw(sh)
+        def polygon(points, color):
+            draw_color_batch(('polygon', tuple(points)), lambda: points, color)
         def rect(x,y,w,h,c):
-            polygon([(x,y),(x+w,y),(x+w,y+h),(x,y+h)], c)
+            draw_color_batch(('rect', x,y,w,h), lambda: [(x,y),(x+w,y),(x+w,y+h),(x,y+h)], c)
         def rounded(x,y,w,h,c,r=7):
             from math import sin, cos, pi
             if w <= 0 or h <= 0: return
             r = min(r,w/2,h/2)
-            pts = []
-            for cx,cy,start in ((x+w-r,y+r,-90),(x+w-r,y+h-r,0),(x+r,y+h-r,90),(x+r,y+r,180)):
-                pts.extend((cx+r*cos((start+i*22.5)*pi/180),cy+r*sin((start+i*22.5)*pi/180)) for i in range(5))
-            polygon(pts,c)
+            def points():
+                pts = []
+                for cx,cy,start in ((x+w-r,y+r,-90),(x+w-r,y+h-r,0),(x+r,y+h-r,90),(x+r,y+r,180)):
+                    pts.extend((cx+r*cos((start+i*22.5)*pi/180),cy+r*sin((start+i*22.5)*pi/180)) for i in range(5))
+                return pts
+            draw_color_batch(('rounded', x,y,w,h,r), points, c)
+        def image_batch(a,b,q,r):
+            sh = self.shaders['image']
+            return _cached_draw_batch(self.draw_batches, ('image',a,b,q,r),
+                lambda: batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+q,b),(a+q,b+r),(a,b+r)],
+                    'texCoord':[(0,0),(1,0),(1,1),(0,1)]}))
+        def fit_text(label, width):
+            return _fit_grid_label(label, width, lambda value: blf.dimensions(0,value)[0])
         def widget(x,y,w,h,c):
             rounded(x,y,w,h,(.32,.32,.32,1),6)
             if w>2 and h>2: rounded(x+1,y+1,w-2,h-2,c,5)
@@ -5986,12 +6044,10 @@ class _GridRuntime:
                         for dx in (-5,-1,3):
                             oven_rect(dx,5.2,2,2,tint)
                         # Reflections on the oven glass, drawn as two slanted quads.
-                        sh = self.shaders['color']
                         for dx in (-3,1):
                             pts = [(cx+(dx+u)*scale,cy+v*scale)
                                    for u,v in ((0,-4),(1.2,-4),(3.2,-1),(2,-1))]
-                            batch = batch_for_shader(sh,'TRI_FAN',{'pos':pts})
-                            sh.bind(); sh.uniform_float('color',ink); batch.draw(sh)
+                            polygon(pts,ink)
                     elif key == 'TEXT_TILES':
                         # High-contrast bullets and bars, centered at every width.
                         ink = (.93,.94,.96,1)
@@ -6004,11 +6060,9 @@ class _GridRuntime:
                         # Material/Shader Editor sphere glyph, matching the native editor icon.
                         from math import sin, cos, pi
                         ink = (.90,.92,.95,1)
-                        sh = self.shaders['color']
                         def disc(cx,cy,r,color):
                             pts = [(cx,cy)] + [(cx+r*cos(2*pi*i/32),cy+r*sin(2*pi*i/32)) for i in range(33)]
-                            batch = batch_for_shader(sh,'TRI_FAN',{'pos':pts})
-                            sh.bind(); sh.uniform_float('color',color); batch.draw(sh)
+                            polygon(pts,color)
                         cx,cy = bx+bw/2,by+14
                         scale = min(1.0,(bw-4)/18)
                         disc(cx,cy,9*scale,ink)
@@ -6443,7 +6497,7 @@ class _GridRuntime:
                     side = tile-32
                     a,b = x+(tile-side)/2,y+24
                     sh = self.shaders['image']
-                    batch = batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+side,b),(a+side,b+side),(a,b+side)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
+                    batch = image_batch(a,b,side,side)
                     gpu.state.blend_set('NONE')
                     sh.bind(); sh.uniform_sampler('image',empty_texture); batch.draw(sh)
                 text(x+8,y+8,'Empty',12,(.58,.58,.58,1))
@@ -6456,7 +6510,7 @@ class _GridRuntime:
                     if mat in pinned: pin_icon(x+5,y+5,14)
                     label_offset = 23 if mat in pinned else 8
                     blf.size(0,13)
-                    while len(label)>1 and blf.dimensions(0,label)[0]>tile-label_offset-8: label=label[:-1]
+                    label = fit_text(label, tile-label_offset-8)
                     text(x+label_offset,y+9,label,13)
                     self.hit.append((x,y,x+tile,y+row_height,mat.name))
                 draw_order = []
@@ -6611,7 +6665,7 @@ class _GridRuntime:
                     a = x+(tile-q)/2
                     b = y+24+(side-r)/2
                     sh=self.shaders['image']
-                    batch=batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+q,b),(a+q,b+r),(a,b+r)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
+                    batch=image_batch(a,b,q,r)
                     gpu.state.blend_set('NONE')
                     sh.bind(); sh.uniform_sampler('image',texture); batch.draw(sh)
                     if dirty: text(x+8,y+26,'Live approx.' if approximate else 'Refresh needed' if (not _auto_native_previews() or _complex_preview(mat)) and key not in self.manual_previews else 'Updating...',10)
@@ -6624,7 +6678,7 @@ class _GridRuntime:
                 if mat in favorites: text(x+tile-18,y+tile-18,'*',15)
                 name=mat.name
                 blf.size(0,12)
-                while len(name)>1 and blf.dimensions(0,name)[0]>tile-16: name=name[:-1]
+                name = fit_text(name, tile-16)
                 text(x+8,y+8,name,12)
                 if mat == active: rect(x+5,y+4,tile-10,2,(.35,.67,1,1))
                 self.hit.append((x,y,x+tile,y+tile,mat.name))
@@ -6668,7 +6722,7 @@ class _GridRuntime:
                         scale=side/max(pw,ph); q,r=pw*scale,ph*scale
                         a,b=gx+(bw-q)/2,py+(side-r)/2
                         sh=self.shaders['image']
-                        batch=batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+q,b),(a+q,b+r),(a,b+r)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
+                        batch=image_batch(a,b,q,r)
                         gpu.state.blend_set('NONE'); sh.bind(); sh.uniform_sampler('image',texture); batch.draw(sh)
                     text(gx+8,py-13,('Live approximation' if live_hover else 'Updating native preview' if dirty_hover else 'Native preview' if native else 'Approximate preview' if preview else 'Preview pending'),10)
                     for i,line in enumerate(stats): text(gx+8,gy+5+17*(len(stats)-1-i),line,12)
@@ -6694,7 +6748,7 @@ class _GridRuntime:
                         q,r = pw*scale,ph*scale
                         a,b = gx+(size-q)/2,gy+22+(side-r)/2
                         sh = self.shaders['image']
-                        batch = batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+q,b),(a+q,b+r),(a,b+r)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
+                        batch = image_batch(a,b,q,r)
                         gpu.state.blend_set('NONE')
                         sh.bind(); sh.uniform_sampler('image',texture); batch.draw(sh)
                     else:

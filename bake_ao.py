@@ -85,6 +85,22 @@ def _geometry_stamp(ob):
 def _smooth_pairs_steps(mesh, domain, mode, cliques=None):
     if domain == 'POINT':
         return _array(mesh.edges, 'vertices', 2, np.int32)
+    if mode == 'FACE':
+        # Polygon loops are stored in consecutive ranges. Construct their
+        # ring adjacency in bulk, in bounded chunks, instead of creating one
+        # Python tuple per corner and reading unused vertex/edge indices.
+        starts = _array(mesh.polygons, 'loop_start', 1, np.int32).ravel()
+        totals = _array(mesh.polygons, 'loop_total', 1, np.int32).ravel()
+        pairs = np.empty((len(mesh.loops), 2), dtype=np.int32)
+        for start in range(0, len(pairs), 65536):
+            end = min(start + 65536, len(pairs))
+            ids = np.arange(start, end, dtype=np.int32)
+            pairs[start:end, 0] = ids
+            pairs[start:end, 1] = ids + 1
+            yield None
+        valid = totals > 0
+        pairs[starts[valid] + totals[valid] - 1, 1] = starts[valid]
+        return pairs
     pairs = []
     loops = _array(mesh.loops, 'vertex_index', 1, np.int32).ravel()
     edge_loops = _array(mesh.loops, 'edge_index', 1, np.int32).ravel()
