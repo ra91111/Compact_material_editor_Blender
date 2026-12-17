@@ -414,10 +414,16 @@ class CME_OT_action(Operator):
 
 def _linked_faces(seeds):
     seen = set(seeds)
+    visited_vertices = set()
     pending = list(seen)
     while pending:
         face = pending.pop()
         for vert in face.verts:
+            # Visit each vertex fan once, even on high-valence/non-manifold
+            # geometry. Connectivity and hidden-face behavior are unchanged.
+            if vert in visited_vertices:
+                continue
+            visited_vertices.add(vert)
             for other in vert.link_faces:
                 if not other.hide and other not in seen:
                     seen.add(other)
@@ -1195,7 +1201,7 @@ class CME_Preferences(bpy.types.AddonPreferences):
     bake_oskey: BoolProperty(name='OS Key', default=False, update=_update_editor_key)
     shortcut_defaults_migrated: BoolProperty(default=False, options={'HIDDEN'})
     shortcut_shift_defaults_migrated: BoolProperty(default=False, options={'HIDDEN'})
-    auto_native_previews: BoolProperty(name='Automatically Render Material Previews', default=False, description='Enable automatic native preview jobs; may stall with remote textures. Manual refresh remains available')
+    auto_native_previews: BoolProperty(name='Automatically Render Material Previews', default=True, description='Enable automatic native preview jobs; may stall with remote textures. Manual refresh remains available')
     def draw(self, context):
         self.layout.operator('cme.restore_default_shortcuts',icon='LOOP_BACK')
         for prefix in _SHORTCUT_TARGETS:
@@ -2105,7 +2111,7 @@ def _refresh_texture_material(mat):
     identity = _preview_identity(mat)
     _forget_preview(identity)
     for grid in list(_grid_instances):
-        if grid.closed or grid.live_context() is None or grid.scene.cme_text_tiles: continue
+        if grid.closed or grid.history_suspended or grid.live_context() is None: continue
         key = (mat.name, mat.as_pointer())
         if key not in grid.preview_signatures: continue
         _mark_grid_preview_dirty(grid, mat, key, monotonic())
@@ -4286,7 +4292,10 @@ class CME_OT_delete(Operator):
 
 def filtered(scene):
     q = scene.cme_search.casefold().strip()
-    mats = sorted(bpy.data.materials, key=lambda m: (m.name.casefold(), m.name)) if scene.cme_project_scope else scene_materials(scene)
+    # Filter before sorting in project scope: large asset libraries often
+    # contain thousands of materials but only a few matches for a search.
+    project_scope = scene.cme_project_scope
+    mats = bpy.data.materials if project_scope else scene_materials(scene)
     if scene.cme_filter == 'SELECTED':
         ctx = bpy.context
         objects = ctx.objects_in_mode if ctx.mode == 'EDIT_MESH' else ctx.selected_objects
@@ -4300,7 +4309,10 @@ def filtered(scene):
         mats = [m for m in mats if m in favorites]
     hidden = {slot.material for slot in scene.cme_hidden_grid if slot.material}
     pinned = {slot.material for slot in scene.cme_pinned if slot.material}
-    return [m for m in mats if (m not in hidden or m in pinned) and q in m.name.casefold()]
+    result = [m for m in mats if (m not in hidden or m in pinned) and (not q or q in m.name.casefold())]
+    if project_scope:
+        result.sort(key=lambda m: (m.name.casefold(), m.name))
+    return result
 
 
 def toggle_favorite(scene, mat):
@@ -4789,11 +4801,11 @@ def _mark_grid_preview_dirty(grid, mat, key, now, manual=False):
     baseline = old[0] if old else grid.native_stamps.get(key)
     # Never read native pixels in a depsgraph callback.
     if manual: grid.manual_previews.add(key)
-    delay = 1.5 if _complex_preview(mat) else (0.8 if grid.scene.cme_delayed_preview else .08)
+    delay = 0.0 if manual else (.35 if grid.scene.cme_delayed_preview else .08)
     if old and key in grid.manual_previews and not manual: return
     grid.dirty_previews[key] = (baseline, now+delay, now+delay+30.0)
     # Coalesce rapid slider edits, but allow a new request once the edit settles.
-    if manual: grid.requested.pop(key[1],None)
+    grid.requested.pop(key[1],None)
     grid.retry.pop(key,None)
     grid.pending = True
 
@@ -4924,6 +4936,38 @@ def _grid_viewport_action(grid, context, action):
     grid.redraw()
 
 
+_DRAW_BATCH_LIMIT = 2048
+
+def _cached_draw_batch(cache, key, create, limit=_DRAW_BATCH_LIMIT):
+    batch = cache.get(key)
+    if batch is not None:
+        cache.move_to_end(key)
+        return batch
+    batch = create()
+    cache[key] = batch
+    while len(cache) > limit:
+        cache.popitem(last=False)
+    return batch
+
+
+def _fit_grid_label(label, width, measure):
+    # Binary search an approximately monotonic glyph advance rather than
+    # repeatedly measuring nearly the whole string. The final candidate is
+    # always measured; very narrow controls can render no label.
+    if not label or width <= 0:
+        return ''
+    if measure(label) <= width:
+        return label
+    lo, hi = 0, len(label) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if measure(label[:mid]) <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return label[:lo]
+
+
 class _GridRuntime:
     # Plain Python state: never retain an RNA Operator in a global registry.
     def __init__(self, context):
@@ -4952,6 +4996,7 @@ class _GridRuntime:
         self.requested = {}
         self.fallback = {}
         self.shaders = {}
+        self.draw_batches = OrderedDict()
         self.pending = False
         self.hit = []
         self.bounds = (0,0,0,0)
@@ -5077,6 +5122,7 @@ class _GridRuntime:
         self.cache.clear(); self.retry.clear(); self.requested.clear(); self.fallback.clear()
         self.preview_queue.clear(); self.preview_signatures.clear(); self.dirty_previews.clear()
         self.native_stamps.clear(); self.manual_previews.clear(); self.hit.clear()
+        self.draw_batches.clear()
         for name in ('drag_origin','resize_origin','quick_pressed','face_pressed','slot_press',
                      'drop_cursor','drop_texture','last_click','pending_slot_rename','object_selection_key',
                      'slot_state','hover_name','pick_bounds','assign_bounds','custom_material','live_slot_signature'):
@@ -5135,7 +5181,7 @@ class _GridRuntime:
                 if key[0] == self.window_key: _gpu_previews.pop(key, None)
         self.drop_texture = self.drop_cursor = None
         self.cache.clear(); self.retry.clear(); self.requested.clear()
-        self.fallback.clear(); self.shaders.clear()
+        self.fallback.clear(); self.draw_batches.clear(); self.shaders.clear()
         self.preview_queue.clear(); self.preview_signatures.clear()
         self.dirty_previews.clear(); self.native_stamps.clear(); self.manual_previews.clear()
         self.area = self.region = self.window = self.wm = self.scene = None
@@ -5186,6 +5232,51 @@ class _GridRuntime:
             if bpy.app.timers.is_registered(callback):
                 bpy.app.timers.unregister(callback)
         pending.clear()
+
+    def request_next_preview(self, context, now):
+        # One job per tick. A slow or delayed tile must never block the page.
+        if self.scene.cme_text_tiles or now - self.last_preview_request < .25:
+            return
+        active = material(self.scene)
+        active_ptr = active.as_pointer() if active else 0
+        auto = _auto_native_previews()
+        queue = sorted(set(self.preview_queue), key=lambda k: (
+            k not in self.manual_previews, k not in self.dirty_previews, k[1] in self.requested,
+            k[1] != active_ptr, k[0] != self.hover_name, k[0]))
+        for key in queue:
+            name, pointer = key
+            manual = key in self.manual_previews
+            dirty = self.dirty_previews.get(key)
+            if not (manual or auto) or now < self.requested.get(pointer, 0):
+                continue
+            if dirty and now < dirty[1]:
+                continue
+            mat = bpy.data.materials.get(name)
+            if mat is None or mat.as_pointer() != pointer or not mat.is_editable:
+                continue
+            # Snapshot before requesting. A cached native image on a newly
+            # opened page may belong to the previous version of the shader.
+            if dirty and dirty[0] is None:
+                self.dirty_previews[key] = (_native_preview_stamp(mat), *dirty[1:])
+            self.last_preview_request = now
+            self.requested[pointer] = now + 2.0
+            try:
+                mat.preview_ensure()
+                mat.asset_generate_preview()
+            except (RuntimeError, ReferenceError, TypeError, AttributeError):
+                try:
+                    with context.temp_override(window=self.window, area=self.area, region=self.region, id=mat):
+                        if not bpy.ops.ed.lib_id_generate_preview.poll():
+                            return
+                        result = bpy.ops.ed.lib_id_generate_preview()
+                        if not {'FINISHED','RUNNING_MODAL'} & result:
+                            return
+                except (RuntimeError, ReferenceError, TypeError, AttributeError):
+                    return
+            self.manual_previews.discard(key)
+            self.requested[pointer] = now + (6.0 if dirty else 15.0)
+            self.retry.pop(key, None)
+            return
 
     def modal(self, context, event):
         if self.closed or self.handle is None: return {'CANCELLED'}
@@ -5278,44 +5369,7 @@ class _GridRuntime:
                 windows = {win.as_pointer() for win in self.wm.windows}
                 for key in list(_gpu_previews):
                     if key[0] not in windows: _gpu_previews.pop(key, None)
-                # Explicitly schedule full-size previews, not just small icons.
-                sent = 0
-                active_mat = material(self.scene)
-                active_ptr = active_mat.as_pointer() if active_mat else 0
-                queue = sorted(set() if self.scene.cme_text_tiles else set(self.preview_queue), key=lambda item: (item not in self.dirty_previews, item[1] != active_ptr, item[0] != self.hover_name, item[0]))
-                dirty_waiting = any(now < item[2] for item in self.dirty_previews.values())
-                for name, pointer in queue:
-                    if sent >= 1 or now-self.last_preview_request < 1.5: break
-                    dirty = self.dirty_previews.get((name,pointer))
-                    if dirty and now < dirty[1]: continue
-                    if self.scene.cme_delayed_preview and any(now < item[1] for item in self.dirty_previews.values()): continue
-                    if dirty_waiting and (name,pointer) not in self.dirty_previews: continue
-                    mat = bpy.data.materials.get(name)
-                    if mat is None or mat.as_pointer() != pointer:
-                        continue
-                    if (not _auto_native_previews() or _complex_preview(mat)) and (name,pointer) not in self.manual_previews:
-                        continue
-                    if now < self.requested.get(pointer, 0):
-                        continue
-                    self.requested[pointer] = now + 1.0
-                    sent += 1
-                    self.last_preview_request = now
-                    self.manual_previews.discard((name,pointer))
-                    try:
-                        # Use the ID API instead of repeatedly invoking the UI preview operator.
-                        # That operator is retained only as a compatibility fallback.
-                        mat.preview_ensure()
-                        mat.asset_generate_preview()
-                        self.requested[pointer] = now + (12.0 if (name,pointer) in self.dirty_previews else 30.0)
-                    except (RuntimeError, ReferenceError, TypeError, AttributeError):
-                        try:
-                            with context.temp_override(window=self.window, area=self.area, region=self.region, id=mat):
-                                if bpy.ops.ed.lib_id_generate_preview.poll():
-                                    result = bpy.ops.ed.lib_id_generate_preview()
-                                    if 'FINISHED' in result or 'RUNNING_MODAL' in result:
-                                        self.requested[pointer] = now + (12.0 if (name,pointer) in self.dirty_previews else 30.0)
-                        except (RuntimeError, ReferenceError, TypeError):
-                            pass
+                self.request_next_preview(context, now)
                 # Also discover newly created materials while the mouse is idle.
                 if self.pending or now - self.last_scan >= 1.0:
                     self.last_scan = now
@@ -5745,21 +5799,33 @@ class _GridRuntime:
         if not self.shaders:
             self.shaders['color'] = gpu.shader.from_builtin('UNIFORM_COLOR')
             self.shaders['image'] = gpu.shader.from_builtin('IMAGE')
-        def polygon(points, color):
+        def draw_color_batch(key, points, color):
             sh = self.shaders['color']
-            batch = batch_for_shader(sh, 'TRI_FAN', {'pos': points})
+            batch = _cached_draw_batch(self.draw_batches, key,
+                lambda: batch_for_shader(sh, 'TRI_FAN', {'pos': points()}))
             gpu.state.blend_set('NONE')
             sh.bind(); sh.uniform_float('color', color); batch.draw(sh)
+        def polygon(points, color):
+            draw_color_batch(('polygon', tuple(points)), lambda: points, color)
         def rect(x,y,w,h,c):
-            polygon([(x,y),(x+w,y),(x+w,y+h),(x,y+h)], c)
+            draw_color_batch(('rect', x,y,w,h), lambda: [(x,y),(x+w,y),(x+w,y+h),(x,y+h)], c)
         def rounded(x,y,w,h,c,r=7):
             from math import sin, cos, pi
             if w <= 0 or h <= 0: return
             r = min(r,w/2,h/2)
-            pts = []
-            for cx,cy,start in ((x+w-r,y+r,-90),(x+w-r,y+h-r,0),(x+r,y+h-r,90),(x+r,y+r,180)):
-                pts.extend((cx+r*cos((start+i*22.5)*pi/180),cy+r*sin((start+i*22.5)*pi/180)) for i in range(5))
-            polygon(pts,c)
+            def points():
+                pts = []
+                for cx,cy,start in ((x+w-r,y+r,-90),(x+w-r,y+h-r,0),(x+r,y+h-r,90),(x+r,y+r,180)):
+                    pts.extend((cx+r*cos((start+i*22.5)*pi/180),cy+r*sin((start+i*22.5)*pi/180)) for i in range(5))
+                return pts
+            draw_color_batch(('rounded', x,y,w,h,r), points, c)
+        def image_batch(a,b,q,r):
+            sh = self.shaders['image']
+            return _cached_draw_batch(self.draw_batches, ('image',a,b,q,r),
+                lambda: batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+q,b),(a+q,b+r),(a,b+r)],
+                    'texCoord':[(0,0),(1,0),(1,1),(0,1)]}))
+        def fit_text(label, width):
+            return _fit_grid_label(label, width, lambda value: blf.dimensions(0,value)[0])
         def widget(x,y,w,h,c):
             rounded(x,y,w,h,(.32,.32,.32,1),6)
             if w>2 and h>2: rounded(x+1,y+1,w-2,h-2,c,5)
@@ -5986,12 +6052,10 @@ class _GridRuntime:
                         for dx in (-5,-1,3):
                             oven_rect(dx,5.2,2,2,tint)
                         # Reflections on the oven glass, drawn as two slanted quads.
-                        sh = self.shaders['color']
                         for dx in (-3,1):
                             pts = [(cx+(dx+u)*scale,cy+v*scale)
                                    for u,v in ((0,-4),(1.2,-4),(3.2,-1),(2,-1))]
-                            batch = batch_for_shader(sh,'TRI_FAN',{'pos':pts})
-                            sh.bind(); sh.uniform_float('color',ink); batch.draw(sh)
+                            polygon(pts,ink)
                     elif key == 'TEXT_TILES':
                         # High-contrast bullets and bars, centered at every width.
                         ink = (.93,.94,.96,1)
@@ -6004,11 +6068,9 @@ class _GridRuntime:
                         # Material/Shader Editor sphere glyph, matching the native editor icon.
                         from math import sin, cos, pi
                         ink = (.90,.92,.95,1)
-                        sh = self.shaders['color']
                         def disc(cx,cy,r,color):
                             pts = [(cx,cy)] + [(cx+r*cos(2*pi*i/32),cy+r*sin(2*pi*i/32)) for i in range(33)]
-                            batch = batch_for_shader(sh,'TRI_FAN',{'pos':pts})
-                            sh.bind(); sh.uniform_float('color',color); batch.draw(sh)
+                            polygon(pts,color)
                         cx,cy = bx+bw/2,by+14
                         scale = min(1.0,(bw-4)/18)
                         disc(cx,cy,9*scale,ink)
@@ -6408,7 +6470,9 @@ class _GridRuntime:
             for k in list(self.native_stamps):
                 if k not in keys and k not in self.cache: self.native_stamps.pop(k,None)
             for k in list(self.dirty_previews):
-                if k not in keys and k not in self.cache: self.dirty_previews.pop(k,None)
+                if k not in keys and k not in self.cache:
+                    self.dirty_previews.pop(k,None)
+                    self.manual_previews.discard(k)
             now = monotonic()
             uploads = 0
             upload_deadline = monotonic() + 0.012
@@ -6443,7 +6507,7 @@ class _GridRuntime:
                     side = tile-32
                     a,b = x+(tile-side)/2,y+24
                     sh = self.shaders['image']
-                    batch = batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+side,b),(a+side,b+side),(a,b+side)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
+                    batch = image_batch(a,b,side,side)
                     gpu.state.blend_set('NONE')
                     sh.bind(); sh.uniform_sampler('image',empty_texture); batch.draw(sh)
                 text(x+8,y+8,'Empty',12,(.58,.58,.58,1))
@@ -6456,7 +6520,7 @@ class _GridRuntime:
                     if mat in pinned: pin_icon(x+5,y+5,14)
                     label_offset = 23 if mat in pinned else 8
                     blf.size(0,13)
-                    while len(label)>1 and blf.dimensions(0,label)[0]>tile-label_offset-8: label=label[:-1]
+                    label = fit_text(label, tile-label_offset-8)
                     text(x+label_offset,y+9,label,13)
                     self.hit.append((x,y,x+tile,y+row_height,mat.name))
                 draw_order = []
@@ -6478,13 +6542,16 @@ class _GridRuntime:
                 dirty = self.dirty_previews.get(key)
                 if dirty:
                     baseline, ready, deadline = dirty
-                    self.pending = True
+                    if now < deadline or key in self.manual_previews:
+                        self.pending = True
                     if now >= ready:
-                        if ((_auto_native_previews() and not _complex_preview(mat)) or key in self.manual_previews) and now >= self.requested.get(key[1],0) and now < deadline:
+                        if (key in self.manual_previews or (_auto_native_previews() and (now < deadline or key[1] not in self.requested))) and now >= self.requested.get(key[1],0):
                             self.preview_queue.append(key)
                         # Compare content even when the native image size is unchanged.
-                        if now >= self.retry.get(key,(0,0))[0] and monotonic() < upload_deadline:
-                            self.retry[key] = (now+(.9 if _complex_preview(mat) else .25),0)
+                        if (key not in self.manual_previews and
+                                (baseline is not None or key[1] in self.requested or not _auto_native_previews()) and
+                                now >= self.retry.get(key,(0,0))[0] and monotonic() < upload_deadline):
+                            self.retry[key] = (now+.20,0)
                             data = _native_preview_data(mat)
                             if data is not None and data[0] != baseline:
                                 stamp, pixels = data
@@ -6555,7 +6622,7 @@ class _GridRuntime:
                         self.preview_queue.append(key)
                         self.pending = True
                 approximate = False
-                live_values = _live_preview_values(mat) if dirty and not self.scene.cme_delayed_preview else None
+                live_values = _live_preview_values(mat) if dirty and (not self.scene.cme_delayed_preview or now >= dirty[1]) else None
                 if live_values is not None:
                     entry = self.fallback.get(key)
                     if (entry is None or entry[3] != live_values) and fallback_uploads < 2 and (mat == active or mat.name == self.hover_name or monotonic() < upload_deadline):
@@ -6575,7 +6642,7 @@ class _GridRuntime:
                     if not dirty and key in self.retry and now >= self.requested.get(key[1], 0):
                         self.preview_queue.append(key)
                     entry = self.fallback.get(key)
-                    if not (dirty and self.scene.cme_delayed_preview) and not first_draw and fallback_uploads < 2 and monotonic() < upload_deadline and ((entry is None and idle) or (entry is not None and check_changes and now >= entry[0])):
+                    if not (dirty and self.scene.cme_delayed_preview and now < dirty[1]) and not first_draw and fallback_uploads < 2 and monotonic() < upload_deadline and ((entry is None and idle) or (entry is not None and check_changes and now >= entry[0])):
                         fallback_uploads += 1
                         try:
                             # Never upscale tiny native icons as the main preview.
@@ -6611,10 +6678,10 @@ class _GridRuntime:
                     a = x+(tile-q)/2
                     b = y+24+(side-r)/2
                     sh=self.shaders['image']
-                    batch=batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+q,b),(a+q,b+r),(a,b+r)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
+                    batch=image_batch(a,b,q,r)
                     gpu.state.blend_set('NONE')
                     sh.bind(); sh.uniform_sampler('image',texture); batch.draw(sh)
-                    if dirty: text(x+8,y+26,'Live approx.' if approximate else 'Refresh needed' if (not _auto_native_previews() or _complex_preview(mat)) and key not in self.manual_previews else 'Updating...',10)
+                    if dirty: text(x+8,y+26,'Live approx.' if approximate else 'Refresh needed' if now >= deadline or (not _auto_native_previews() and key not in self.manual_previews and key[1] not in self.requested) else 'Updating...',10)
                     elif approximate: text(x+8,y+26,'Approx.',10)
                 else:
                     text(x+8,y+tile//2,'Preview pending',12)
@@ -6624,7 +6691,7 @@ class _GridRuntime:
                 if mat in favorites: text(x+tile-18,y+tile-18,'*',15)
                 name=mat.name
                 blf.size(0,12)
-                while len(name)>1 and blf.dimensions(0,name)[0]>tile-16: name=name[:-1]
+                name = fit_text(name, tile-16)
                 text(x+8,y+8,name,12)
                 if mat == active: rect(x+5,y+4,tile-10,2,(.35,.67,1,1))
                 self.hit.append((x,y,x+tile,y+tile,mat.name))
@@ -6637,7 +6704,7 @@ class _GridRuntime:
                     entry = self.fallback.get(key)
                     native = self.cache.get(key)
                     dirty_hover = key in self.dirty_previews
-                    live_hover = dirty_hover and not self.scene.cme_delayed_preview and entry is not None and _live_preview_values(mat) == entry[3]
+                    live_hover = dirty_hover and entry is not None and _live_preview_values(mat) == entry[3]
                     preview = entry[1] if live_hover else native or (entry[1] if entry else None)
                     nodes = mat.node_tree.nodes if mat.node_tree else ()
                     images = {n.image for n in nodes if n.type == 'TEX_IMAGE' and n.image}
@@ -6668,7 +6735,7 @@ class _GridRuntime:
                         scale=side/max(pw,ph); q,r=pw*scale,ph*scale
                         a,b=gx+(bw-q)/2,py+(side-r)/2
                         sh=self.shaders['image']
-                        batch=batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+q,b),(a+q,b+r),(a,b+r)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
+                        batch=image_batch(a,b,q,r)
                         gpu.state.blend_set('NONE'); sh.bind(); sh.uniform_sampler('image',texture); batch.draw(sh)
                     text(gx+8,py-13,('Live approximation' if live_hover else 'Updating native preview' if dirty_hover else 'Native preview' if native else 'Approximate preview' if preview else 'Preview pending'),10)
                     for i,line in enumerate(stats): text(gx+8,gy+5+17*(len(stats)-1-i),line,12)
@@ -6694,7 +6761,7 @@ class _GridRuntime:
                         q,r = pw*scale,ph*scale
                         a,b = gx+(size-q)/2,gy+22+(side-r)/2
                         sh = self.shaders['image']
-                        batch = batch_for_shader(sh,'TRI_FAN',{'pos':[(a,b),(a+q,b),(a+q,b+r),(a,b+r)],'texCoord':[(0,0),(1,0),(1,1),(0,1)]})
+                        batch = image_batch(a,b,q,r)
                         gpu.state.blend_set('NONE')
                         sh.bind(); sh.uniform_sampler('image',texture); batch.draw(sh)
                     else:
@@ -7222,7 +7289,7 @@ def _preview_cache_updates(scene, depsgraph):
     if not changed and not trees and not image_changed: return
     now = monotonic()
     for grid in list(_grid_instances):
-        if grid.history_suspended or grid.scene is None or grid.live_context() is None or grid.scene.cme_text_tiles: continue
+        if grid.history_suspended or grid.scene is None or grid.live_context() is None: continue
         active = material(grid.scene)
         for key in list(grid.preview_signatures):
             if key[1] not in changed and not trees and not image_changed: continue
@@ -7330,7 +7397,7 @@ def register():
         _registered_scene_props.append('cme_text_tiles')
         bpy.types.Scene.cme_preview_size = IntProperty(default=5,min=2,max=10)
         _registered_scene_props.append('cme_preview_size')
-        bpy.types.Scene.cme_delayed_preview = BoolProperty(name="Delayed Preview", description="Keep cached thumbnails while editing; complex shaders use manual refresh", default=True)
+        bpy.types.Scene.cme_delayed_preview = BoolProperty(name="Delayed Preview", description="Wait briefly for edits to settle before refreshing thumbnails", default=True)
         _registered_scene_props.append('cme_delayed_preview')
         bpy.types.Scene.cme_search = bpy.props.StringProperty(default="")
         _registered_scene_props.append('cme_search')

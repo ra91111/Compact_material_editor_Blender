@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.83 — Material previews
+
+- Enable automatic previews by default, including textured and multilayer materials. Existing explicit opt-outs are preserved.
+- Clear old request cooldowns on edits, prioritize changed materials and prevent one delayed tile from blocking the page.
+- Refresh simple material approximations after a short pause and check native preview results more frequently.
+- Allow immediate manual refresh and track edits while names-only mode is active.
+
+## 1.0.82 — Performance and runtime validation
+
+- Traverse each vertex fan only once for linked material assignment, avoiding quadratic work on dense high-valence geometry.
+- Filter project materials before sorting so searches in large material libraries do less work.
+- Build per-face AO smoothing adjacency in bounded NumPy chunks, preserving exact corner neighbors.
+- Reuse immutable GPU draw batches in a bounded per-editor LRU cache; clear it when the editor closes or history changes.
+- Fit long grid labels using binary search instead of repeated character-by-character truncation.
+- Add reproducible Blender runtime, benchmark and standalone regression tests.
+
 ## 1.0.81
 
 - Restored Material Override toggle in Quick Edit settings with a sphere icon and active-state indication.

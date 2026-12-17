@@ -19,7 +19,7 @@ A compact material management and shader editing tool inspired by the 3ds Max Co
 - Optimized height blending and live adjustments for supported existing shader parameters.
 - Copy supported shader displacement into a separate mesh, retaining UVs and vertex colors.
 - Dedicated Shader Editor and UV Editor windows, customizable default shortcuts, remembered window size and automatic version display.
-- Memory-only preview caching and optional automatic preview rendering (off by default), reducing blocking file operations on network shares.
+- Memory-only preview caching and automatic grid preview rendering, including textured materials. Disable **Automatically Render Material Previews** in the add-on preferences for slow network shares. Use Refresh to request previews manually. Delay waits briefly after editing before updating.
 
 - Separate movable Baking window with a cleaner compact layout and collapsible sections for geometry-based ambient occlusion output to named vertex color attributes and individual RGBA channels.
 
