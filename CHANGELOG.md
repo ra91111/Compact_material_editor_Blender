@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.83 — Material previews
+
+- Enable automatic previews by default, including textured and multilayer materials. Existing explicit opt-outs are preserved.
+- Clear old request cooldowns on edits, prioritize changed materials and prevent one delayed tile from blocking the page.
+- Refresh simple material approximations after a short pause and check native preview results more frequently.
+- Allow immediate manual refresh and track edits while names-only mode is active.
+
 ## 1.0.82 — Performance and runtime validation
 
 - Traverse each vertex fan only once for linked material assignment, avoiding quadratic work on dense high-valence geometry.

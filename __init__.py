@@ -1201,7 +1201,7 @@ class CME_Preferences(bpy.types.AddonPreferences):
     bake_oskey: BoolProperty(name='OS Key', default=False, update=_update_editor_key)
     shortcut_defaults_migrated: BoolProperty(default=False, options={'HIDDEN'})
     shortcut_shift_defaults_migrated: BoolProperty(default=False, options={'HIDDEN'})
-    auto_native_previews: BoolProperty(name='Automatically Render Material Previews', default=False, description='Enable automatic native preview jobs; may stall with remote textures. Manual refresh remains available')
+    auto_native_previews: BoolProperty(name='Automatically Render Material Previews', default=True, description='Enable automatic native preview jobs; may stall with remote textures. Manual refresh remains available')
     def draw(self, context):
         self.layout.operator('cme.restore_default_shortcuts',icon='LOOP_BACK')
         for prefix in _SHORTCUT_TARGETS:
@@ -2111,7 +2111,7 @@ def _refresh_texture_material(mat):
     identity = _preview_identity(mat)
     _forget_preview(identity)
     for grid in list(_grid_instances):
-        if grid.closed or grid.live_context() is None or grid.scene.cme_text_tiles: continue
+        if grid.closed or grid.history_suspended or grid.live_context() is None: continue
         key = (mat.name, mat.as_pointer())
         if key not in grid.preview_signatures: continue
         _mark_grid_preview_dirty(grid, mat, key, monotonic())
@@ -4801,11 +4801,11 @@ def _mark_grid_preview_dirty(grid, mat, key, now, manual=False):
     baseline = old[0] if old else grid.native_stamps.get(key)
     # Never read native pixels in a depsgraph callback.
     if manual: grid.manual_previews.add(key)
-    delay = 1.5 if _complex_preview(mat) else (0.8 if grid.scene.cme_delayed_preview else .08)
+    delay = 0.0 if manual else (.35 if grid.scene.cme_delayed_preview else .08)
     if old and key in grid.manual_previews and not manual: return
     grid.dirty_previews[key] = (baseline, now+delay, now+delay+30.0)
     # Coalesce rapid slider edits, but allow a new request once the edit settles.
-    if manual: grid.requested.pop(key[1],None)
+    grid.requested.pop(key[1],None)
     grid.retry.pop(key,None)
     grid.pending = True
 
@@ -5233,6 +5233,51 @@ class _GridRuntime:
                 bpy.app.timers.unregister(callback)
         pending.clear()
 
+    def request_next_preview(self, context, now):
+        # One job per tick. A slow or delayed tile must never block the page.
+        if self.scene.cme_text_tiles or now - self.last_preview_request < .25:
+            return
+        active = material(self.scene)
+        active_ptr = active.as_pointer() if active else 0
+        auto = _auto_native_previews()
+        queue = sorted(set(self.preview_queue), key=lambda k: (
+            k not in self.manual_previews, k not in self.dirty_previews, k[1] in self.requested,
+            k[1] != active_ptr, k[0] != self.hover_name, k[0]))
+        for key in queue:
+            name, pointer = key
+            manual = key in self.manual_previews
+            dirty = self.dirty_previews.get(key)
+            if not (manual or auto) or now < self.requested.get(pointer, 0):
+                continue
+            if dirty and now < dirty[1]:
+                continue
+            mat = bpy.data.materials.get(name)
+            if mat is None or mat.as_pointer() != pointer or not mat.is_editable:
+                continue
+            # Snapshot before requesting. A cached native image on a newly
+            # opened page may belong to the previous version of the shader.
+            if dirty and dirty[0] is None:
+                self.dirty_previews[key] = (_native_preview_stamp(mat), *dirty[1:])
+            self.last_preview_request = now
+            self.requested[pointer] = now + 2.0
+            try:
+                mat.preview_ensure()
+                mat.asset_generate_preview()
+            except (RuntimeError, ReferenceError, TypeError, AttributeError):
+                try:
+                    with context.temp_override(window=self.window, area=self.area, region=self.region, id=mat):
+                        if not bpy.ops.ed.lib_id_generate_preview.poll():
+                            return
+                        result = bpy.ops.ed.lib_id_generate_preview()
+                        if not {'FINISHED','RUNNING_MODAL'} & result:
+                            return
+                except (RuntimeError, ReferenceError, TypeError, AttributeError):
+                    return
+            self.manual_previews.discard(key)
+            self.requested[pointer] = now + (6.0 if dirty else 15.0)
+            self.retry.pop(key, None)
+            return
+
     def modal(self, context, event):
         if self.closed or self.handle is None: return {'CANCELLED'}
         if self.history_suspended: return {'PASS_THROUGH'}
@@ -5324,44 +5369,7 @@ class _GridRuntime:
                 windows = {win.as_pointer() for win in self.wm.windows}
                 for key in list(_gpu_previews):
                     if key[0] not in windows: _gpu_previews.pop(key, None)
-                # Explicitly schedule full-size previews, not just small icons.
-                sent = 0
-                active_mat = material(self.scene)
-                active_ptr = active_mat.as_pointer() if active_mat else 0
-                queue = sorted(set() if self.scene.cme_text_tiles else set(self.preview_queue), key=lambda item: (item not in self.dirty_previews, item[1] != active_ptr, item[0] != self.hover_name, item[0]))
-                dirty_waiting = any(now < item[2] for item in self.dirty_previews.values())
-                for name, pointer in queue:
-                    if sent >= 1 or now-self.last_preview_request < 1.5: break
-                    dirty = self.dirty_previews.get((name,pointer))
-                    if dirty and now < dirty[1]: continue
-                    if self.scene.cme_delayed_preview and any(now < item[1] for item in self.dirty_previews.values()): continue
-                    if dirty_waiting and (name,pointer) not in self.dirty_previews: continue
-                    mat = bpy.data.materials.get(name)
-                    if mat is None or mat.as_pointer() != pointer:
-                        continue
-                    if (not _auto_native_previews() or _complex_preview(mat)) and (name,pointer) not in self.manual_previews:
-                        continue
-                    if now < self.requested.get(pointer, 0):
-                        continue
-                    self.requested[pointer] = now + 1.0
-                    sent += 1
-                    self.last_preview_request = now
-                    self.manual_previews.discard((name,pointer))
-                    try:
-                        # Use the ID API instead of repeatedly invoking the UI preview operator.
-                        # That operator is retained only as a compatibility fallback.
-                        mat.preview_ensure()
-                        mat.asset_generate_preview()
-                        self.requested[pointer] = now + (12.0 if (name,pointer) in self.dirty_previews else 30.0)
-                    except (RuntimeError, ReferenceError, TypeError, AttributeError):
-                        try:
-                            with context.temp_override(window=self.window, area=self.area, region=self.region, id=mat):
-                                if bpy.ops.ed.lib_id_generate_preview.poll():
-                                    result = bpy.ops.ed.lib_id_generate_preview()
-                                    if 'FINISHED' in result or 'RUNNING_MODAL' in result:
-                                        self.requested[pointer] = now + (12.0 if (name,pointer) in self.dirty_previews else 30.0)
-                        except (RuntimeError, ReferenceError, TypeError):
-                            pass
+                self.request_next_preview(context, now)
                 # Also discover newly created materials while the mouse is idle.
                 if self.pending or now - self.last_scan >= 1.0:
                     self.last_scan = now
@@ -6462,7 +6470,9 @@ class _GridRuntime:
             for k in list(self.native_stamps):
                 if k not in keys and k not in self.cache: self.native_stamps.pop(k,None)
             for k in list(self.dirty_previews):
-                if k not in keys and k not in self.cache: self.dirty_previews.pop(k,None)
+                if k not in keys and k not in self.cache:
+                    self.dirty_previews.pop(k,None)
+                    self.manual_previews.discard(k)
             now = monotonic()
             uploads = 0
             upload_deadline = monotonic() + 0.012
@@ -6532,13 +6542,16 @@ class _GridRuntime:
                 dirty = self.dirty_previews.get(key)
                 if dirty:
                     baseline, ready, deadline = dirty
-                    self.pending = True
+                    if now < deadline or key in self.manual_previews:
+                        self.pending = True
                     if now >= ready:
-                        if ((_auto_native_previews() and not _complex_preview(mat)) or key in self.manual_previews) and now >= self.requested.get(key[1],0) and now < deadline:
+                        if (key in self.manual_previews or (_auto_native_previews() and (now < deadline or key[1] not in self.requested))) and now >= self.requested.get(key[1],0):
                             self.preview_queue.append(key)
                         # Compare content even when the native image size is unchanged.
-                        if now >= self.retry.get(key,(0,0))[0] and monotonic() < upload_deadline:
-                            self.retry[key] = (now+(.9 if _complex_preview(mat) else .25),0)
+                        if (key not in self.manual_previews and
+                                (baseline is not None or key[1] in self.requested or not _auto_native_previews()) and
+                                now >= self.retry.get(key,(0,0))[0] and monotonic() < upload_deadline):
+                            self.retry[key] = (now+.20,0)
                             data = _native_preview_data(mat)
                             if data is not None and data[0] != baseline:
                                 stamp, pixels = data
@@ -6609,7 +6622,7 @@ class _GridRuntime:
                         self.preview_queue.append(key)
                         self.pending = True
                 approximate = False
-                live_values = _live_preview_values(mat) if dirty and not self.scene.cme_delayed_preview else None
+                live_values = _live_preview_values(mat) if dirty and (not self.scene.cme_delayed_preview or now >= dirty[1]) else None
                 if live_values is not None:
                     entry = self.fallback.get(key)
                     if (entry is None or entry[3] != live_values) and fallback_uploads < 2 and (mat == active or mat.name == self.hover_name or monotonic() < upload_deadline):
@@ -6629,7 +6642,7 @@ class _GridRuntime:
                     if not dirty and key in self.retry and now >= self.requested.get(key[1], 0):
                         self.preview_queue.append(key)
                     entry = self.fallback.get(key)
-                    if not (dirty and self.scene.cme_delayed_preview) and not first_draw and fallback_uploads < 2 and monotonic() < upload_deadline and ((entry is None and idle) or (entry is not None and check_changes and now >= entry[0])):
+                    if not (dirty and self.scene.cme_delayed_preview and now < dirty[1]) and not first_draw and fallback_uploads < 2 and monotonic() < upload_deadline and ((entry is None and idle) or (entry is not None and check_changes and now >= entry[0])):
                         fallback_uploads += 1
                         try:
                             # Never upscale tiny native icons as the main preview.
@@ -6668,7 +6681,7 @@ class _GridRuntime:
                     batch=image_batch(a,b,q,r)
                     gpu.state.blend_set('NONE')
                     sh.bind(); sh.uniform_sampler('image',texture); batch.draw(sh)
-                    if dirty: text(x+8,y+26,'Live approx.' if approximate else 'Refresh needed' if (not _auto_native_previews() or _complex_preview(mat)) and key not in self.manual_previews else 'Updating...',10)
+                    if dirty: text(x+8,y+26,'Live approx.' if approximate else 'Refresh needed' if now >= deadline or (not _auto_native_previews() and key not in self.manual_previews and key[1] not in self.requested) else 'Updating...',10)
                     elif approximate: text(x+8,y+26,'Approx.',10)
                 else:
                     text(x+8,y+tile//2,'Preview pending',12)
@@ -6691,7 +6704,7 @@ class _GridRuntime:
                     entry = self.fallback.get(key)
                     native = self.cache.get(key)
                     dirty_hover = key in self.dirty_previews
-                    live_hover = dirty_hover and not self.scene.cme_delayed_preview and entry is not None and _live_preview_values(mat) == entry[3]
+                    live_hover = dirty_hover and entry is not None and _live_preview_values(mat) == entry[3]
                     preview = entry[1] if live_hover else native or (entry[1] if entry else None)
                     nodes = mat.node_tree.nodes if mat.node_tree else ()
                     images = {n.image for n in nodes if n.type == 'TEX_IMAGE' and n.image}
@@ -7276,7 +7289,7 @@ def _preview_cache_updates(scene, depsgraph):
     if not changed and not trees and not image_changed: return
     now = monotonic()
     for grid in list(_grid_instances):
-        if grid.history_suspended or grid.scene is None or grid.live_context() is None or grid.scene.cme_text_tiles: continue
+        if grid.history_suspended or grid.scene is None or grid.live_context() is None: continue
         active = material(grid.scene)
         for key in list(grid.preview_signatures):
             if key[1] not in changed and not trees and not image_changed: continue
@@ -7384,7 +7397,7 @@ def register():
         _registered_scene_props.append('cme_text_tiles')
         bpy.types.Scene.cme_preview_size = IntProperty(default=5,min=2,max=10)
         _registered_scene_props.append('cme_preview_size')
-        bpy.types.Scene.cme_delayed_preview = BoolProperty(name="Delayed Preview", description="Keep cached thumbnails while editing; complex shaders use manual refresh", default=True)
+        bpy.types.Scene.cme_delayed_preview = BoolProperty(name="Delayed Preview", description="Wait briefly for edits to settle before refreshing thumbnails", default=True)
         _registered_scene_props.append('cme_delayed_preview')
         bpy.types.Scene.cme_search = bpy.props.StringProperty(default="")
         _registered_scene_props.append('cme_search')

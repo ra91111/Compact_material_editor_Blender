@@ -55,6 +55,25 @@ def main():
             assert len(created)==count,(len(created),count)
             print('PASS stable preview layout reuses batches:',len(grid.draw_batches))
             assert any('texCoord' in item for item in created)
+            # Feed real Blender ImagePreview buffers through the draw loop.
+            key=(m.name,m.as_pointer())
+            image=m.preview_ensure()
+            image.image_size=(96,96)
+            image.image_pixels_float=[1.,0.,0.,1.]*(96*96)
+            stamp=cme._native_preview_stamp(m)
+            assert stamp is not None
+            grid.native_stamps[key]=stamp
+            original=grid.cache[key]
+            cme._mark_grid_preview_dirty(grid,m,key,cme.monotonic()-1)
+            grid.requested[key[1]]=cme.monotonic()+1
+            grid.draw_grid()
+            assert key in grid.dirty_previews and grid.cache[key] is original
+            image.image_pixels_float=[0.,1.,0.,1.]*(96*96)
+            grid.retry.clear()
+            grid.draw_grid()
+            assert key not in grid.dirty_previews and grid.cache[key] is not original
+            assert grid.native_stamps[key]==cme._native_preview_stamp(m)
+            print('PASS same-size native pixel change replaces cached thumbnail')
             scene.cme_text_tiles=True
             grid.draw_grid()
             count=len(created)
