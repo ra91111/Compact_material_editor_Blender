@@ -7,6 +7,7 @@ permissions:
   contents: read
 jobs:
   blender:
+    name: Blender ${{ matrix.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -41,3 +42,11 @@ jobs:
           done
       - name: Measure performance
         run: blender -b -t 2 --factory-startup --python-exit-code 1 -P tests/blender_benchmark.py
+      - name: Draw grid in a Blender window
+        shell: bash
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -o pipefail
+          timeout 160 xvfb-run -a -s "-screen 0 1920x1200x24" blender --factory-startup --gpu-backend opengl -t 2 --python-exit-code 1 -P tests/blender_window.py | tee "$RUNNER_TEMP/window.log"
+          grep -q '^CME_WINDOW_PASS' "$RUNNER_TEMP/window.log"

@@ -15,4 +15,4 @@ license = ["SPDX:GPL-3.0-or-later"]
 files = "Open texture images selected by the user"
 
 [build]
-paths_exclude_pattern = ["__pycache__/", "*.pyc", "*.pyo", "/.git/", "/.gitignore", "/*.zip", "/tests/", "/artwork/", "/assets/", "/.gitattributes"]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", "*.pyo", "/.git/", "/.github/", "/.gitignore", "/*.zip", "/tests/", "/artwork/", "/assets/", "/.gitattributes"]
