@@ -1,0 +1,52 @@
+name: Blender runtime
+on:
+  push:
+    branches: [ci/blender-runtime-1083, main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  blender:
+    name: Blender ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '4.5.18'
+            series: '4.5'
+            sha256: '1109ac2261edee8d1074283ddefc6f150a7590e1d6c73ac00144ce64cc81ffad'
+          - version: '5.3.1'
+            series: '5.3'
+            sha256: '32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch and verify Blender
+        run: |
+          curl -fsSL --retry 3 "https://download.blender.org/release/Blender${{ matrix.series }}/blender-${{ matrix.version }}-linux-x64.tar.xz" -o "$RUNNER_TEMP/blender.tar.xz"
+          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blender.tar.xz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/blender"
+          tar -xf "$RUNNER_TEMP/blender.tar.xz" -C "$RUNNER_TEMP/blender" --strip-components=1
+          echo "$RUNNER_TEMP/blender" >> "$GITHUB_PATH"
+      - name: Build and validate
+        run: |
+          blender --command extension build --output-dir "$RUNNER_TEMP"
+          blender --command extension validate "$RUNNER_TEMP"/compact_material_editor-*.zip
+      - name: Test add-on and preview scheduling
+        run: |
+          for test in tests/blender_runtime.py tests/blender_previews.py tests/blender_grid_draw_mock.py tests/test_*.py; do
+            blender -b -t 2 --factory-startup --python-exit-code 1 -P "$test"
+          done
+      - name: Measure performance
+        run: blender -b -t 2 --factory-startup --python-exit-code 1 -P tests/blender_benchmark.py
+      - name: Draw grid in a Blender window
+        shell: bash
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -o pipefail
+          timeout 160 xvfb-run -a -s "-screen 0 1920x1200x24" blender --factory-startup --gpu-backend opengl -t 2 --python-exit-code 1 -P tests/blender_window.py | tee "$RUNNER_TEMP/window.log"
+          grep -q '^CME_WINDOW_PASS' "$RUNNER_TEMP/window.log"
