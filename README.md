@@ -2,11 +2,13 @@
 
 ![Compact Material Editor for Blender](artwork/featured-image.webp)
 
-**Version 1.0.81 · Blender 4.5.0–5.3.x (target compatibility) · GPL-3.0-or-later**
+**Version 1.0.103 · Blender 4.5.0–5.3.x (target compatibility) · GPL-3.0-or-later**
 
 A compact material management and shader editing tool inspired by the 3ds Max Compact Material Editor, designed for environment art and game development.
 
 ## Features
+
+- Object Slots filter displays only the active object’s assigned materials in slot order, including unused slots.
 
 - Auto Select Users toggle directly in the floating and detached material grid filter row; uses the existing scene setting.
 
@@ -90,3 +92,6 @@ The main grid button mirrors the current 3D viewport setting. Clicking it toggle
 - Main grid Face Orientation toggle mirrors the current viewport overlay setting and enables overlays when needed.
 
 The Backface Culling button also sets Scene Display shading for Workbench renders, even when another render engine is active. The button state follows the current viewport.
+
+## Docked material editor area
+Click the material sphere icon in a supported editor header, or search F3 for Compact Material Editor Area. Click the return icon or grid X to restore the previous editor. This uses a Shader Editor host, not a new native editor type. Its toolbar and sidebar are hidden synchronously during hosting and restored when using the toggle to return to the native editor. Other areas and global interface preferences are not changed. Narrow or short areas may require enlargement.

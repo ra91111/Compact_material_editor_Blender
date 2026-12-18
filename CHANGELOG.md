@@ -1,5 +1,104 @@
 # Changelog
 
+## 1.0.103
+
+- Hide the docked Shader Editor toolbar and sidebar synchronously, avoiding native region fade animations that could redraw them over the material grid.
+- Only write changed visibility flags; restore the native sidebar state on closing or cancelling the docked grid.
+- Preserve the existing UV/editor toggle history and leave global UI preferences unchanged.
+
+## 1.0.102
+- Attempt sidebar visibility updates even before the window region exists; compare host spaces by RNA pointer.
+
+## 1.0.101
+
+- Apply docked sidebar visibility in the owning editor context, including after region rebuilds.
+- Start deferred host initialization without the initial 150 ms delay.
+
+## 1.0.100
+
+- Preserve the original editor when switching directly from the UV toggle to the docked material editor.
+- Restore the original editor on docked drawing errors instead of leaving an empty shader host.
+- Ignore stale UV history after a manual editor switch.
+
+## 1.0.99
+
+- Avoid double-counting docked outer margins when drawing.
+- Restore the previous editor after a host initialization timeout when the host is still active.
+
+## 1.0.98
+
+- Reapply docked Shader Editor sidebar visibility after initialization and on modal timer events, scoped to the active host.
+
+## 1.0.97
+
+- Hide host Shader Editor side panels synchronously before deferred grid startup; preserve original visibility through activation and cancellation.
+
+## 1.0.96
+
+- Reserve docked outer margins before calculating preview rows and panel heights to prevent the grid disappearing at resize thresholds.
+
+## 1.0.95
+
+- Initialize search focus before modal events to prevent docked grid closure.
+- Retry deferred host initialization while Blender rebuilds editor regions.
+
+## 1.0.94
+
+- Skip conflicting CME shortcuts, including custom bindings; do not reactivate disabled keymap items.
+- Scope docked sidebar shortcut interception and search focus to the host region.
+- Restore sidebar visibility on the original host space, including after native editor switching.
+
+## 1.0.93
+
+- Hide native Shader Editor sidebar and toolbar during docked material editing; restore visibility on close.
+- Prevent the N shortcut from reopening the sidebar over the docked grid.
+
+## 1.0.92
+- Docked material grid now uses the Shader Editor instead of a 3D Viewport host.
+
+## 1.0.91
+
+- Defer docked grid startup until the host editor is initialized; recover rebuilt window regions.
+- Use UV_DATA header icon and cancel pending host startup when switching to UV.
+
+## 1.0.90
+
+- Added native header UV Editor area toggle with previous editor restoration.
+- Switching from docked CME closes its overlay before opening UV Editor.
+
+## 1.0.89
+
+- Reserve native header overlap in docked grid layout and keep header controls accessible.
+
+## 1.0.88
+
+- Docked editor header button toggles back to the original editor and subtype.
+- Native header mouse events pass through the material grid modal handler.
+- Keep the same material icon visible at the start of supported headers.
+
+## 1.0.87
+- Added experimental docked material grid using existing editor areas and header controls.
+- Restore previous editor with the header return button or grid close button.
+
+
+## 1.0.86 - Restore Object Slots
+
+- Clicking Slots restores hidden materials assigned to the active object, even when already active.
+- Hide All respects pinned materials; unrelated hidden materials stay hidden.
+- Synchronize Quick Edit with the active object material on restore.
+
+## 1.0.85 — Object Slots filter
+
+- Added Object Slots (Slots on narrow windows) to the grid filter row.
+- Display unique assigned materials in active-object slot order, including hidden palette materials and unused assigned slots.
+- Keep the filter when selecting material slots; refresh on active-object changes.
+
+## 1.0.84 — Material slot selection
+
+- Synchronize slot clicks with the active grid material, Quick Edit and Shader Editor.
+- Reveal the selected material and navigate to its page; preserve object selection and material assignments.
+- Clear Quick Edit when selecting an empty slot.
+
 ## 1.0.83 — Material previews
 
 - Enable automatic previews by default, including textured and multilayer materials. Existing explicit opt-outs are preserved.

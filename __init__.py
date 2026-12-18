@@ -4290,11 +4290,38 @@ class CME_OT_delete(Operator):
         return {'FINISHED'}
 
 
+def restore_object_slots(scene, ob):
+    mats = list(dict.fromkeys(slot.material for slot in ob.material_slots if slot.material)) if ob else []
+    targets = set(mats)
+    for i in reversed(range(len(scene.cme_hidden_grid))):
+        if scene.cme_hidden_grid[i].material in targets:
+            scene.cme_hidden_grid.remove(i)
+    scene.cme_filter = 'OBJECT_SLOTS'
+    scene.cme_search = ''
+    scene.cme_page = 0
+    primary = ob.active_material if ob else None
+    if primary in targets:
+        choose(scene, primary)
+    elif mats:
+        choose(scene, mats[0])
+    else:
+        scene.cme_selection.clear()
+        scene.cme_active = None
+    invalidate_materials()
+
+
 def filtered(scene):
     q = scene.cme_search.casefold().strip()
     # Filter before sorting in project scope: large asset libraries often
     # contain thousands of materials but only a few matches for a search.
     project_scope = scene.cme_project_scope
+    if scene.cme_filter == 'OBJECT_SLOTS':
+        ob = bpy.context.view_layer.objects.active if bpy.context.view_layer else None
+        # Preserve slot order and honor explicit palette hiding until Slots is clicked.
+        hidden = {slot.material for slot in scene.cme_hidden_grid if slot.material}
+        pinned = {slot.material for slot in scene.cme_pinned if slot.material}
+        return [m for m in dict.fromkeys(slot.material for slot in ob.material_slots if slot.material)
+                if (m not in hidden or m in pinned) and (not q or q in m.name.casefold())] if ob else []
     mats = bpy.data.materials if project_scope else scene_materials(scene)
     if scene.cme_filter == 'SELECTED':
         ctx = bpy.context
@@ -4876,7 +4903,7 @@ def _find_live_area(window_key, screen_key, area_key, region_key, area_type=None
                 if area.as_pointer() != area_key: continue
                 if area_type is not None and area.type != area_type: return None
                 for region in area.regions:
-                    if region.type == 'WINDOW' and region.as_pointer() == region_key:
+                    if region.type == 'WINDOW' and (region_key is None or region.as_pointer() == region_key):
                         return wm, win, area, region
                 return None
             return None
@@ -4968,9 +4995,40 @@ def _fit_grid_label(label, width, measure):
     return label[:lo]
 
 
+def _set_host_sidebar_visibility(window, area, space, state):
+    """Update the active host without starting Blender's region fade animation.
+
+    Blender animates overlapping RNA region updates only when the affected
+    area is the current context area. Keep the owning window, but clear the
+    area/region in the override so the visibility changes are synchronous.
+    Never change global animation, overlap or user preference settings.
+    """
+    if area.type != 'NODE_EDITOR' or area.spaces.active.as_pointer() != space.as_pointer():
+        return
+    with bpy.context.temp_override(window=window, area=None, region=None):
+        for name, value in zip(('show_region_ui', 'show_region_toolbar'), state):
+            if getattr(space, name) != value:
+                setattr(space, name, value)
+    area.tag_redraw()
+
+
+def _hide_host_sidebars(window, area):
+    if area.ui_type == 'ShaderNodeTree':
+        _set_host_sidebar_visibility(window, area, area.spaces.active, (False, False))
+
+
 class _GridRuntime:
     # Plain Python state: never retain an RNA Operator in a global registry.
-    def __init__(self, context):
+    def __init__(self, context, host_previous=""):
+        self.host_previous = host_previous
+        self.host_previous_ui = ""
+        self.host_sidebar_state = None
+        self.host_sidebar_space = None
+        if host_previous and context.area.type == 'NODE_EDITOR':
+            space = context.area.spaces.active
+            self.host_sidebar_space = space
+            self.host_sidebar_state = (space.show_region_ui, space.show_region_toolbar)
+            _hide_host_sidebars(context.window, context.area)
         self.area = context.area
         self.window = context.window
         self.window_key = self.window.as_pointer()
@@ -4979,7 +5037,7 @@ class _GridRuntime:
         self.wm_key = self.wm.as_pointer() if hasattr(self, "wm") else context.window_manager.as_pointer()
         self.area_type = self.area.type
         self.closed = False
-        self.detached = self.window_key in _detached_windows
+        self.detached = bool(self.host_previous) or self.window_key in _detached_windows
         self.first_draw = True
         self.wm = context.window_manager
         self.timer = None
@@ -5051,6 +5109,7 @@ class _GridRuntime:
         self.hover_since = 0.0
         self.hover_cursor = (0,0)
         self.hover_visible = False
+        self.search_editing = False
 
     def follow_objects(self, context, now):
         if not self.scene.cme_follow_objects or context.mode != 'OBJECT':
@@ -5095,14 +5154,22 @@ class _GridRuntime:
         if state != self.slot_state:
             previous = self.slot_state
             self.slot_state = state
+            if self.scene.cme_filter == 'OBJECT_SLOTS' and (previous is None or state is None or previous[0] != state[0]):
+                restore_object_slots(self.scene, ob)
             if previous is None or state is None or previous[0] != state[0] or previous[3] != state[3]:
                 _material_cache.pop(self.scene.as_pointer(), None)
             self.redraw()
 
     def live_context(self):
         if self.closed: return None
-        return _find_live_area(self.window_key, self.screen_key, self.area_key,
+        live = _find_live_area(self.window_key, self.screen_key, self.area_key,
                                self.region_key, self.area_type, self.wm_key)
+        if live is None and self.host_previous:
+            live = _find_live_area(self.window_key, self.screen_key, self.area_key,
+                                   None, self.area_type, self.wm_key)
+            if live is not None:
+                self.region_key = live[3].as_pointer()
+        return live
 
     def redraw(self):
         live = self.live_context()
@@ -5161,6 +5228,16 @@ class _GridRuntime:
     def close(self, redraw=False):
         if self.closed: return
         self.cancel_pending_edits()
+        if self.host_sidebar_state is not None:
+            try:
+                space = self.host_sidebar_space
+                live = self.live_context()
+                if live is not None:
+                    _set_host_sidebar_visibility(live[1], live[2], space, self.host_sidebar_state)
+            except (ReferenceError, RuntimeError, AttributeError):
+                pass
+        self.host_sidebar_state = None
+        self.host_sidebar_space = None
         self.closed = True
         from . import bake_ao
         bake_ao.restore_viewport_preview(owner=self)
@@ -5283,8 +5360,18 @@ class _GridRuntime:
         if self.history_suspended: return {'PASS_THROUGH'}
         live = self.live_context()
         if live is None or getattr(self, 'draw_failed', False):
-            self.close(); return {'CANCELLED'}
+            if live is not None and self.host_previous and live[2].ui_type == "ShaderNodeTree":
+                _restore_host_area(self, live[2])
+            else:
+                self.close()
+            return {'CANCELLED'}
         self.wm, self.window, self.area, self.region = live
+        # Only recover a genuinely visible sidebar, without starting an animation.
+        if self.host_previous and event.type == 'TIMER' and self.area.ui_type == 'ShaderNodeTree':
+            space = self.area.spaces.active
+            if self.host_sidebar_space is not None and space.as_pointer() == self.host_sidebar_space.as_pointer():
+                if space.show_region_ui or space.show_region_toolbar:
+                    _hide_host_sidebars(self.window, self.area)
         if not context.window or context.window.as_pointer() != self.window_key:
             return {'PASS_THROUGH'}
         if self.window_key in _rename_dialog_windows:
@@ -5295,9 +5382,24 @@ class _GridRuntime:
             return {'PASS_THROUGH'}
         if context.scene != self.scene:
             self.close(); return {'CANCELLED'}
+        if self.host_previous and event.type == 'N' and not (event.ctrl or event.alt or event.shift or event.oskey) and not self.search_editing:
+            if (context.area and context.area.as_pointer() == self.area_key
+                    and self.region.x <= event.mouse_x < self.region.x + self.region.width
+                    and self.region.y <= event.mouse_y < self.region.y + self.region.height):
+                return {'RUNNING_MODAL'}
         if event.type == 'Z' and (event.ctrl or event.oskey) and not event.alt:
             self.search_editing = False
             return {'PASS_THROUGH'}
+        # Native header clicks must reach Blender even while the grid owns a modal interaction.
+        if self.host_previous and event.type in {'LEFTMOUSE', 'RIGHTMOUSE', 'MIDDLEMOUSE', 'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+            if any(r.type in {'HEADER', 'TOOL_HEADER'} and r.width > 0 and r.height > 0
+                   and r.x <= event.mouse_x < r.x + r.width
+                   and r.y <= event.mouse_y < r.y + r.height for r in self.area.regions):
+                self.search_editing = False
+                return {'PASS_THROUGH'}
+        # Release search focus when the pointer leaves this editor.
+        if self.search_editing and event.type != 'TIMER' and not (self.region.x <= event.mouse_x < self.region.x + self.region.width and self.region.y <= event.mouse_y < self.region.y + self.region.height):
+            self.search_editing = False
         # Capture text only while the toolbar search field has focus.
         if getattr(self, 'search_editing', False):
             if event.type == 'WINDOW_DEACTIVATE':
@@ -5640,8 +5742,23 @@ class _GridRuntime:
                                         # Linked read-only materials cannot be renamed.
                                         pass
                                 elif event.value == 'PRESS':
-                                    # Keep the grid's chosen material as the assignment source.
                                     _activate_shader_slot(context, ob, key[1])
+                                    # Slot inspection must not invoke Auto Select Users or assign materials.
+                                    if sm is not None:
+                                        remember(self.scene, sm)
+                                        visible = filtered(self.scene)
+                                        if sm not in visible:
+                                            if self.scene.cme_filter != 'OBJECT_SLOTS':
+                                                self.scene.cme_filter = 'ALL'
+                                            self.scene.cme_search = ''
+                                            invalidate_materials()
+                                            visible = filtered(self.scene)
+                                        if sm in visible:
+                                            self.scene.cme_page = visible.index(sm) // max(1, self.capacity)
+                                    else:
+                                        self.scene.cme_selection.clear()
+                                        self.scene.cme_active = None
+                                    self.object_selection_key = _object_selection_snapshot(context)[0]
                                     self.last_click = (click_key, now)
                                 self.redraw(); return {'RUNNING_MODAL'}
                             elif event.value == 'PRESS':
@@ -5693,6 +5810,8 @@ class _GridRuntime:
                             if event.value == 'PRESS' and bpy.ops.cme.edit_material_slot.poll():
                                 self.queue_edit('edit_material_slot', 'EXEC_DEFAULT', action='ADD')
                         elif key == 'STAR': toggle_favorite(self.scene,material(self.scene))
+                        elif key == 'OBJECT_SLOTS':
+                            restore_object_slots(self.scene, self.window.view_layer.objects.active)
                         else:
                             self.scene.cme_filter = key; self.scene.cme_page = 0
                         self.redraw(); return {'RUNNING_MODAL'}
@@ -5709,6 +5828,10 @@ class _GridRuntime:
                 self.last_click = None
                 return {'RUNNING_MODAL'}
             if inside and right-32 <= x <= right and header_top-32 <= y <= header_top:
+                if self.host_previous:
+                    area = self.area
+                    _restore_host_area(self, area)
+                    return {'FINISHED'}
                 self.close(redraw=not self.detached)
                 if self.detached:
                     _detached_windows.discard(self.window_key)
@@ -5895,7 +6018,24 @@ class _GridRuntime:
         first_draw = self.first_draw
         self.first_draw = False
         region_w,region_h = self.region.width,self.region.height
+        # Viewport headers can overlap the WINDOW region in hosted areas.
+        # Reserve their actual screen-space intersection before laying out tiles.
+        host_bottom = 0
+        if self.host_previous:
+            region_top = self.region.y + region_h
+            for r in self.area.regions:
+                if r.type not in {'HEADER', 'TOOL_HEADER'} or r.height <= 0 or r.width <= 0:
+                    continue
+                if r.y >= region_top or r.y + r.height <= self.region.y:
+                    continue
+                if r.y + r.height / 2 >= self.region.y + region_h / 2:
+                    region_top = min(region_top, r.y)
+                else:
+                    host_bottom = max(host_bottom, r.y + r.height - self.region.y)
+            region_h = max(0, region_top - self.region.y - host_bottom - 8)
         w,h = region_w,region_h
+        if self.host_previous:
+            h = max(0, h - 8)  # reserve docked outer margins before layout
         if self.manual_size and not self.detached:
             w = min(w,max(100,int(self.manual_size[0])))
             h = min(h,max(120,int(self.manual_size[1])))
@@ -5918,6 +6058,8 @@ class _GridRuntime:
         quick_target = 348 if h >= 120 + bottom_inset + extra_footer + 348 + header_extra else 300
         if h < 120 + bottom_inset + extra_footer + quick_target + header_extra: quick_target = 0
         remaining = h - (120 + bottom_inset + extra_footer + quick_target + header_extra)
+        if self.host_previous:
+            remaining = max(0, remaining)
         prop_height = 56 if remaining >= 156 else 28 if remaining >= 28 else 0
         slot_budget = remaining - prop_height
         slot_count = len(bpy.context.object.material_slots) if bpy.context.object else 0
@@ -5931,7 +6073,7 @@ class _GridRuntime:
         self.custom_button = None
         self.pending = False
         self.preview_queue = []
-        if w < 100 or h < 120 + bottom_inset + extra_footer:
+        if w < 100 or h < 120 + bottom_inset + extra_footer + (header_extra if self.host_previous else 0):
             self.bounds = (0,0,0,0)
             return
         grid_w = max(64, w-24)
@@ -5972,6 +6114,11 @@ class _GridRuntime:
         if self.minimized:
             height = 32
             left,bottom = (4,max(4,h-36)) if self.detached else _grid_position(w,h,width,height,self.position)
+        if self.host_previous:
+            if height + 8 > h:
+                # The host budget already reserves its outer margins.
+                bottom = max(0, h-height)
+            bottom += host_bottom
         self.bounds=(left,bottom,left+width,bottom+height)
         # Center the actual tile span after manual/detached width adjustments.
         grid_left = left + (width - draw_cols * tile) / 2
@@ -5987,7 +6134,7 @@ class _GridRuntime:
             gpu.state.depth_test_set('NONE')
             gpu.state.depth_mask_set(False)
             gpu.state.blend_set('ALPHA')
-            if self.detached: rect(0,0,w,h,(.16,.16,.16,1))
+            if self.detached: rect(0,host_bottom,w,h,(.16,.16,.16,1))
             rounded(left,bottom,width,height,(.32,.32,.32,1),12)
             rounded(left+1,bottom+1,width-2,height-2,(.115,.115,.115,1),11)
             header_top = bottom+height-self.header_extra
@@ -6417,7 +6564,7 @@ class _GridRuntime:
                     if blf.dimensions(0,label)[0] > half-6: label = 'Select' if i == 0 else 'Deselect'
                     text(bx+max(2,(half-blf.dimensions(0,label)[0])/2),by+6,label,12)
             tools_y = bottom + extra_footer
-            labels = [('ALL','All'),('AUTO_SELECT_USERS','Auto Select Users' if width >= 820 else 'Auto Users'),('SELECTED','Selected'),('FAVORITES','Favorites')]
+            labels = [('ALL','All'),('AUTO_SELECT_USERS','Auto Select Users' if width >= 820 else 'Auto Users'),('SELECTED','Selected'),('OBJECT_SLOTS','Object Slots' if width >= 820 else 'Slots'),('FAVORITES','Favorites')]
             if not self.detached: labels.append(('PICK','Pick'))
             favorites = {slot.material for slot in self.scene.cme_favorites if slot.material}
             starred = material(self.scene) in favorites
@@ -6994,6 +7141,7 @@ class CME_OT_grid_layout(Operator):
 
 class CME_OT_grid(Operator):
     bl_idname = 'cme.open_material_grid'
+    host_previous: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     bl_label = 'Open Clickable Material Grid'
     bl_description = 'Toggle material grid. Drag header to move; click X or repeat shortcut to close. Ctrl/Shift multi-select; scroll over grid to change pages'
 
@@ -7016,12 +7164,15 @@ class CME_OT_grid(Operator):
                 instance.close()
                 continue
             if same:
-                instance.close(redraw=True)
+                if instance.host_previous:
+                    _restore_host_area(instance, context.area)
+                else:
+                    instance.close(redraw=True)
                 toggled = True
         if toggled: return {'FINISHED'}
         state = None
         try:
-            state = _GridRuntime(context)
+            state = _GridRuntime(context, self.host_previous)
             self._runtime = state
             state.start()
             if context.window_manager.modal_handler_add(self) is False:
@@ -7046,6 +7197,195 @@ class CME_OT_grid(Operator):
     def cancel(self, context):
         state = getattr(self, '_runtime', None)
         if state is not None: state.close()
+
+
+def _restore_host_area(grid, area):
+    previous, subtype = grid.host_previous, grid.host_previous_ui
+    grid.close(redraw=True)
+    area.type = previous
+    if subtype and area.ui_type != subtype:
+        area.ui_type = subtype
+    area.tag_redraw()
+
+
+class CME_OT_host_grid(Operator):
+    bl_idname = 'cme.host_grid'
+    bl_label = 'Compact Material Editor Area'
+    bl_description = 'Use this editor area for the material grid, or restore its previous editor'
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.window and context.area and context.area.type not in {'TOPBAR','STATUSBAR','PREFERENCES','FILE_BROWSER'})
+
+    def execute(self, context):
+        area = context.area
+        for grid in list(_grid_instances):
+            if grid.area_key == area.as_pointer() and grid.window_key == context.window.as_pointer():
+                if grid.host_previous and area.ui_type == "ShaderNodeTree":
+                    _restore_host_area(grid, area)
+                    return {'FINISHED'}
+                grid.close(redraw=True)
+        key = (context.window.as_pointer(), area.as_pointer())
+        uv_previous = _uv_area_previous.pop(key, None)
+        previous, subtype = uv_previous if uv_previous and area.ui_type == "UV" else (area.type, area.ui_type)
+        if key in _host_pending:
+            old = _host_pending.pop(key)
+            _restore_pending_sidebar(old)
+            _set_area_type(area, *old[:2])
+            return {'FINISHED'}
+        screen_key = context.window.screen.as_pointer()
+        pending = [previous, subtype, None, None, key, screen_key]
+        _host_pending[key] = pending
+        try:
+            _set_area_type(area, 'NODE_EDITOR', 'ShaderNodeTree')
+            space = area.spaces.active
+            pending[2] = space
+            pending[3] = (space.show_region_ui, space.show_region_toolbar)
+            _hide_host_sidebars(context.window, area)
+        except Exception as exc:
+            _host_pending.pop(key, None)
+            _restore_pending_sidebar(pending)
+            _set_area_type(area, previous, subtype)
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        attempts = 0
+        def launch():
+            nonlocal attempts
+            if _host_pending.get(key) is not pending: return None
+            live = _find_live_area(key[0], screen_key, key[1], None, 'NODE_EDITOR')
+            if live is None:
+                attempts += 1
+                if attempts < 20: return 0.1
+                _host_pending.pop(key, None)
+                _restore_pending_sidebar(pending)
+                # Restore only if the user has not switched away from the host.
+                for win in bpy.context.window_manager.windows:
+                    if win.as_pointer() == key[0] and win.screen.as_pointer() == screen_key:
+                        for candidate in win.screen.areas:
+                            if candidate.as_pointer() == key[1] and candidate.ui_type == "ShaderNodeTree":
+                                _set_area_type(candidate, previous, subtype)
+                return None
+            _host_pending.pop(key, None)
+            if live[2].ui_type != 'ShaderNodeTree':
+                _restore_pending_sidebar(pending)
+                return None
+            wm, win, host, region = live
+            try:
+                with bpy.context.temp_override(window=win, area=host, region=region):
+                    result = bpy.ops.cme.open_material_grid('INVOKE_DEFAULT', host_previous=previous)
+                if 'RUNNING_MODAL' not in result:
+                    raise RuntimeError('Could not open material editor area')
+                grid = next(g for g in _grid_instances if (g.window_key, g.area_key) == key)
+                grid.host_previous_ui = subtype
+                grid.host_sidebar_space = pending[2]
+                grid.host_sidebar_state = pending[3]
+                # Region initialization can restore visibility after the initial switch.
+                space = host.spaces.active
+                grid.host_sidebar_space = space
+                _hide_host_sidebars(win, host)
+            except Exception as exc:
+                _restore_pending_sidebar(pending)
+                _set_area_type(host, previous, subtype)
+                print('Compact Material Editor host:', exc)
+            return None
+        bpy.app.timers.register(launch, first_interval=0.0)
+        return {'FINISHED'}
+
+
+_host_pending = {}
+
+
+def _restore_pending_sidebar(pending):
+    if pending[2] is not None and pending[3] is not None:
+        try:
+            live = _find_live_area(pending[4][0], pending[5], pending[4][1], None, 'NODE_EDITOR')
+            if live is not None:
+                _set_host_sidebar_visibility(live[1], live[2], pending[2], pending[3])
+        except (ReferenceError, RuntimeError, AttributeError):
+            pass
+
+
+def _clear_pending_hosts():
+    for pending in _host_pending.values():
+        _restore_pending_sidebar(pending)
+    _host_pending.clear()
+
+
+
+_uv_area_previous = {}
+
+
+def _uv_area_key(context):
+    return (context.window.as_pointer(), context.area.as_pointer())
+
+
+def _set_area_type(area, kind, subtype):
+    area.type = kind
+    if subtype and area.ui_type != subtype:
+        area.ui_type = subtype
+    area.tag_redraw()
+
+
+class CME_OT_host_uv(Operator):
+    bl_idname = 'cme.host_uv'
+    bl_label = 'Toggle UV Editor Area'
+    bl_description = 'Switch this area to the UV Editor or restore its previous editor'
+
+    @classmethod
+    def poll(cls, context):
+        return CME_OT_host_grid.poll(context)
+
+    def execute(self, context):
+        area = context.area
+        key = _uv_area_key(context)
+        pending = _host_pending.pop(key, None)
+        if pending:
+            _restore_pending_sidebar(pending)
+            _set_area_type(area, *pending[:2])
+        previous = _uv_area_previous.get(key)
+        if previous and area.ui_type == 'UV':
+            try:
+                _set_area_type(area, *previous)
+            except (RuntimeError, ValueError, TypeError) as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+            _uv_area_previous.pop(key, None)
+            return {'FINISHED'}
+        _uv_area_previous.pop(key, None)
+        for grid in list(_grid_instances):
+            if (grid.window_key, grid.area_key) == key:
+                if grid.host_previous:
+                    _restore_host_area(grid, area)
+                else:
+                    grid.close(redraw=True)
+        previous = (area.type, area.ui_type)
+        if previous[1] == 'UV':
+            return {'FINISHED'}
+        try:
+            _set_area_type(area, 'IMAGE_EDITOR', 'UV')
+        except (RuntimeError, ValueError, TypeError) as exc:
+            _set_area_type(area, *previous)
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        _uv_area_previous[key] = previous
+        return {'FINISHED'}
+
+
+_host_headers = []
+
+def _host_header(self, context):
+    if not CME_OT_host_grid.poll(context): return
+    hosted = any(g.host_previous and not g.closed and g.area_key == context.area.as_pointer() and g.window_key == context.window.as_pointer() for g in _grid_instances)
+    self.layout.operator('cme.host_grid', text='', icon='MATERIAL', depress=hosted)
+    self.layout.operator('cme.host_uv', text='', icon='UV_DATA', depress=context.area.ui_type == 'UV')
+
+
+def _register_host_headers():
+    for name in ('VIEW3D_HT_header','OUTLINER_HT_header','PROPERTIES_HT_header','IMAGE_HT_header','NODE_HT_header','TEXT_HT_header','CONSOLE_HT_header','DOPESHEET_HT_header','GRAPH_HT_header','NLA_HT_header','SEQUENCER_HT_header','CLIP_HT_header','SPREADSHEET_HT_header','INFO_HT_header','FILEBROWSER_HT_header'):
+        header = getattr(bpy.types, name, None)
+        if header is not None:
+            header.prepend(_host_header)
+            _host_headers.append(header)
 
 
 # Compatibility operator for existing custom keymaps and scripts.
@@ -7162,10 +7502,8 @@ def _register_keymaps(key=None):
             if prefix=='bake' and space!='VIEW_3D': continue
             conflict=_native_shortcut_conflict(configs,space,binding)
             if conflict:
-                if binding==_SHORTCUT_DEFAULTS[prefix]:
-                    _shortcut_notices.setdefault(prefix,[]).append('Skipped in '+name+': '+conflict)
-                    continue
-                _shortcut_notices.setdefault(prefix,[]).append('Potential conflict in '+name+': '+conflict)
+                _shortcut_notices.setdefault(prefix,[]).append('Skipped in '+name+': '+conflict)
+                continue
             desired[(name,space,_SHORTCUT_OPS[prefix])]=binding
 
     # Preserve item identity across preference edits. Rebuilding every item
@@ -7182,7 +7520,6 @@ def _register_keymaps(key=None):
         if kmi.value != 'PRESS': kmi.value='PRESS'
         for field,value in zip(_SHORTCUT_FIELDS[1:],binding[1:]):
             if getattr(kmi,field)!=value: setattr(kmi,field,value)
-        if not kmi.active: kmi.active=True
 
     maps={}
     for (name,space,op),binding in desired.items():
@@ -7204,6 +7541,8 @@ _history_in_progress = False
 
 @bpy.app.handlers.persistent
 def _reset_runtime(*args):
+    _clear_pending_hosts()
+    _uv_area_previous.clear()
     global _history_in_progress
     _history_in_progress = False
     from . import bake_ao
@@ -7305,7 +7644,7 @@ def _preview_cache_updates(scene, depsgraph):
         try: grid.redraw()
         except (ReferenceError,RuntimeError): pass
 
-classes = (CME_OT_scene_backface_culling, CME_OT_texture_mapping, CME_OT_extra_maps, CME_OT_apply_extra_map, CME_OT_bake_vertex_displacement, CME_OT_open_uv_window, CME_OT_open_shader_window, CME_OT_assign_editor_shortcut, CME_OT_restore_default_shortcuts, CME_OT_rename_slot_material, CME_OT_vertex_blend_apply_top, CME_OT_vertex_blend, CME_OT_assign_grid_shortcut, CME_OT_grid_layout, CME_OT_custom_properties_popup, CME_OT_assign_grid_slot, CME_OT_edit_material_slot, CME_OT_material_slots_popup, CME_OT_alpha_source, CME_OT_ao_settings, CME_OT_remove_ao, CME_OT_orm_settings, CME_OT_remove_orm, CME_Preferences, CME_OT_quick_color, CME_OT_browse_channel_image, CME_OT_open_channel_image, CME_OT_choose_channel_image, CME_OT_remove_texture, CME_OT_disconnect_channel, CME_OT_reload_texture, CME_OT_override, CME_OT_isolate, CME_OT_clean_slots, CME_OT_copy_properties, CME_OT_paste_properties, CME_Slot, CME_OT_drop_material, CME_OT_detach, CME_OT_grid, CME_OT_grid_single_key, CME_OT_legacy_grid, CME_OT_batch, CME_OT_action, CME_OT_assign_material, CME_OT_remove_all_materials, CME_OT_select_faces, CME_OT_material_options, CME_OT_preview, CME_OT_delete, CME_OT_refresh_previews, CME_MT_material_context, CME_PT_view, CME_PT_shader)
+classes = (CME_OT_host_uv, CME_OT_host_grid, CME_OT_scene_backface_culling, CME_OT_texture_mapping, CME_OT_extra_maps, CME_OT_apply_extra_map, CME_OT_bake_vertex_displacement, CME_OT_open_uv_window, CME_OT_open_shader_window, CME_OT_assign_editor_shortcut, CME_OT_restore_default_shortcuts, CME_OT_rename_slot_material, CME_OT_vertex_blend_apply_top, CME_OT_vertex_blend, CME_OT_assign_grid_shortcut, CME_OT_grid_layout, CME_OT_custom_properties_popup, CME_OT_assign_grid_slot, CME_OT_edit_material_slot, CME_OT_material_slots_popup, CME_OT_alpha_source, CME_OT_ao_settings, CME_OT_remove_ao, CME_OT_orm_settings, CME_OT_remove_orm, CME_Preferences, CME_OT_quick_color, CME_OT_browse_channel_image, CME_OT_open_channel_image, CME_OT_choose_channel_image, CME_OT_remove_texture, CME_OT_disconnect_channel, CME_OT_reload_texture, CME_OT_override, CME_OT_isolate, CME_OT_clean_slots, CME_OT_copy_properties, CME_OT_paste_properties, CME_Slot, CME_OT_drop_material, CME_OT_detach, CME_OT_grid, CME_OT_grid_single_key, CME_OT_legacy_grid, CME_OT_batch, CME_OT_action, CME_OT_assign_material, CME_OT_remove_all_materials, CME_OT_select_faces, CME_OT_material_options, CME_OT_preview, CME_OT_delete, CME_OT_refresh_previews, CME_MT_material_context, CME_PT_view, CME_PT_shader)
 _registered_classes = []
 _registered_scene_props = []
 _menu_registered = False
@@ -7326,6 +7665,11 @@ def _cleanup_registration():
         (bpy.app.handlers.undo_post,_history_resume), (bpy.app.handlers.redo_post,_history_resume),
     ):
         if callback in handlers: handlers.remove(callback)
+    for header in _host_headers:
+        header.remove(_host_header)
+    _host_headers.clear()
+    _clear_pending_hosts()
+    _uv_area_previous.clear()
     _unregister_keymaps()
     for name in reversed(_registered_scene_props):
         if hasattr(bpy.types.Scene, name): delattr(bpy.types.Scene, name)
@@ -7377,7 +7721,7 @@ def register():
         _registered_scene_props.append('cme_pinned')
         bpy.types.Scene.cme_hidden_grid = CollectionProperty(type=CME_Slot)
         _registered_scene_props.append('cme_hidden_grid')
-        bpy.types.Scene.cme_filter = bpy.props.EnumProperty(name='Material Filter',items=[('ALL','All',''),('SELECTED','Selected Objects',''),('FAVORITES','Favorites',''),('PINNED','Pinned','')],default='ALL')
+        bpy.types.Scene.cme_filter = bpy.props.EnumProperty(name='Material Filter',items=[('ALL','All',''),('SELECTED','Selected Objects',''),('OBJECT_SLOTS','Object Slots','Only materials assigned to the active object, in slot order'),('FAVORITES','Favorites',''),('PINNED','Pinned','')],default='ALL')
         _registered_scene_props.append('cme_filter')
         bpy.types.Scene.cme_selection = CollectionProperty(type=CME_Slot)
         _registered_scene_props.append('cme_selection')
@@ -7405,6 +7749,7 @@ def register():
         _registered_scene_props.append('cme_grid_size')
         bpy.types.Scene.cme_grid_position = bpy.props.FloatVectorProperty(name='Material Grid Position', size=2, default=(0.5,0.5), min=0.0,max=1.0)
         _registered_scene_props.append('cme_grid_position')
+        _register_host_headers()
         _register_keymaps()
         _registration_complete = True
         _refresh_keyconfigs(bpy.context.window_manager.keyconfigs)
@@ -7418,7 +7763,12 @@ def unregister():
         bake_ao.close_overlays()
         _vertex_dialogs.clear()
         for token in list(_vertex_live_sessions): _vertex_live_restore(token)
-        for instance in list(_grid_instances): instance.close()
+        for instance in list(_grid_instances):
+            live = instance.live_context()
+            if instance.host_previous and live is not None:
+                _restore_host_area(instance, live[2])
+            else:
+                instance.close()
         _release_shader_pins(force=True)
         if bpy.app.timers.is_registered(_launch_image_browser):
             bpy.app.timers.unregister(_launch_image_browser)

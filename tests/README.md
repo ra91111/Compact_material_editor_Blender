@@ -82,3 +82,25 @@ per editor and clears on history preparation and closure.
   refactor was intentionally avoided to reduce regression risk.
 - Only the two stated Blender builds were run; this is not a guarantee of
   compatibility with every intermediate version or future build.
+
+## Docked editor regression (1.0.103)
+
+The windowed test in `blender_host_transitions.py` reproduces the visible
+Shader Editor toolbars and sidebar that could obstruct the material grid in
+1.0.102. It checks visibility flags and region dimensions immediately on
+activation and through subsequent draws, plus Properties/Outliner/3D View
+restoration, both UV toggle paths, four native sidebar combinations, pending
+cancellation, and unregister cleanup. It checks a separate editor and global
+overlap preferences remain unchanged. The test uses factory settings and
+focuses on UI transitions rather than preview performance.
+
+Run in a disposable desktop session or under Xvfb:
+
+```sh
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1920x1200x24" blender --factory-startup --gpu-backend opengl -t 2 --python-exit-code 1 -P tests/blender_host_transitions.py
+```
+
+The test prints `CME_HOST_PASS` on success; CI requires this marker. Version
+1.0.103 was validated and installed locally in Blender 5.3.1, and its sidebar
+fix was also confirmed by the maintainer on Windows. The earlier audit and
+benchmark results above refer to the prior tested versions.
