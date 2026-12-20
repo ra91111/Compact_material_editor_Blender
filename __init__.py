@@ -115,6 +115,9 @@ class CME_OT_scene_backface_culling(Operator):
         return bool(context.area and context.area.type == 'VIEW_3D' and context.scene)
 
     def execute(self, context):
+        if not _viewport_edit_begin():
+            self.report({'WARNING'}, 'Wait for the current Blender preview/render job before changing culling')
+            return {'CANCELLED'}
         shading = context.area.spaces.active.shading
         enabled = not shading.show_backface_culling
         materials = collect_scene_materials(context.scene)
@@ -130,8 +133,9 @@ class CME_OT_scene_backface_culling(Operator):
                 continue
             try:
                 if mat.use_backface_culling != enabled:
+                    # The RNA setter already tags the material. Avoid a second
+                    # dependency-graph invalidation for each material.
                     mat.use_backface_culling = enabled
-                    mat.update_tag()
                     changed += 1
             except (RuntimeError, AttributeError, TypeError):
                 skipped += 1
@@ -140,6 +144,7 @@ class CME_OT_scene_backface_culling(Operator):
         for window in context.window_manager.windows:
             for area in window.screen.areas:
                 area.tag_redraw()
+        _viewport_edit_end()
         self.report({'INFO'}, f"Backface culling {'ON' if enabled else 'OFF'}: {changed} materials changed, {skipped} skipped; Workbench synchronized")
         return {'FINISHED'}
 
@@ -1202,6 +1207,8 @@ class CME_Preferences(bpy.types.AddonPreferences):
     shortcut_defaults_migrated: BoolProperty(default=False, options={'HIDDEN'})
     shortcut_shift_defaults_migrated: BoolProperty(default=False, options={'HIDDEN'})
     auto_native_previews: BoolProperty(name='Automatically Render Material Previews', default=True, description='Enable automatic native preview jobs; may stall with remote textures. Manual refresh remains available')
+    safe_large_scene_previews: BoolProperty(name='Pause Automatic Previews in Heavy Scenes', default=True,
+        description='Use cached or approximate thumbnails in scenes with 500 or more objects or 500,000 or more mesh faces; manual refresh remains available')
     def draw(self, context):
         self.layout.operator('cme.restore_default_shortcuts',icon='LOOP_BACK')
         for prefix in _SHORTCUT_TARGETS:
@@ -1215,6 +1222,7 @@ class CME_Preferences(bpy.types.AddonPreferences):
             for status in _effective_shortcut_status(context.window_manager.keyconfigs,prefix,_shortcut_binding(self,prefix)):
                 box.label(text=status)
         self.layout.prop(self, 'auto_native_previews')
+        self.layout.prop(self, 'safe_large_scene_previews')
         self.layout.label(text='Previews are cached in memory; no background disk scans')
 
 
@@ -1226,13 +1234,37 @@ class CME_OT_override(Operator):
     bl_idname = 'cme.override_material'
     bl_label = 'Toggle View Layer Material Override'
     bl_options = {'UNDO'}
+    queued: bpy.props.BoolProperty(default=False, options={'HIDDEN','SKIP_SAVE'})
+    expected_uid: bpy.props.StringProperty(default='', options={'HIDDEN','SKIP_SAVE'})
+    target_uid: bpy.props.StringProperty(default='', options={'HIDDEN','SKIP_SAVE'})
+    target_name: bpy.props.StringProperty(default='', options={'HIDDEN','SKIP_SAVE'})
+
     def execute(self, context):
         layer = context.view_layer
-        if layer.material_override:
-            layer.material_override = None
-        elif material(context.scene):
-            layer.material_override = material(context.scene)
-        else: return {'CANCELLED'}
+        previous = layer.material_override
+        if self.queued:
+            # Do not overwrite an intervening native override or use a newly
+            # selected material when the original click was deferred.
+            if (str(previous.session_uid) if previous else '') != self.expected_uid:
+                return {'CANCELLED'}
+            target = None
+            if self.target_uid:
+                target = bpy.data.materials.get(self.target_name)
+                if not target or str(target.session_uid) != self.target_uid:
+                    target = next((m for m in bpy.data.materials if str(m.session_uid)==self.target_uid), None)
+                if target is None:
+                    return {'CANCELLED'}
+        else:
+            target = None if previous else material(context.scene)
+        if previous is None and target is None:
+            return {'CANCELLED'}
+        if not _viewport_edit_begin():
+            self.report({'WARNING'}, 'Wait for the current Blender preview/render job before changing override')
+            return {'CANCELLED'}
+        try:
+            layer.material_override = target
+        finally:
+            _viewport_edit_end()
         return {'FINISHED'}
 
 class CME_OT_isolate(Operator):
@@ -4470,18 +4502,143 @@ def draw_pin_control(layout, scene):
     row.enabled = bool(targets)
     action(row, "PIN", "Unpin from Grid" if targets and targets <= pinned else "Keep in Grid", "PINNED" if targets and targets <= pinned else "UNPINNED")
 
-def _auto_native_previews():
+# Blender owns the native jobs; never launch another preview or change the global
+# viewport while a native preview/render job is in flight. All state is runtime-only.
+_preview_pause_until = 0.0
+_preview_launch_until = 0.0
+_viewport_invalidation_until = 0.0
+_viewport_pending = set()
+_panel_preview_queue = OrderedDict()
+_panel_preview_attempted = set()
+_preview_load_cache = {}
+
+
+def _native_render_busy():
+    return (bpy.app.is_job_running('RENDER_PREVIEW') or
+            bpy.app.is_job_running('RENDER'))
+
+
+def _preview_job_busy(now):
+    return now < _preview_launch_until or _native_render_busy()
+
+
+def _pause_preview_requests(now, seconds=2.0):
+    global _preview_pause_until
+    _preview_pause_until = max(_preview_pause_until, now + seconds)
+
+
+def _viewport_edit_begin():
+    global _viewport_invalidation_until
+    now = monotonic()
+    if _preview_job_busy(now):
+        return False
+    _pause_preview_requests(now)
+    # Override, culling and visualization do not change the preview shader graph.
+    _viewport_invalidation_until = max(_viewport_invalidation_until, now + 0.75)
+    return True
+
+
+def _viewport_edit_end():
+    global _viewport_invalidation_until
+    now = monotonic()
+    _pause_preview_requests(now)
+    _viewport_invalidation_until = max(_viewport_invalidation_until, now + 0.75)
+
+
+def _preview_can_launch(now):
+    return not _viewport_pending and now >= _preview_pause_until and not _preview_job_busy(now)
+
+
+def _start_native_preview(mat, now):
+    global _preview_launch_until
+    # Reserve a grace window even when Blender has not exposed the job flag yet.
+    _preview_launch_until = max(_preview_launch_until, now + 0.75)
+    mat.preview_ensure()
+    mat.asset_generate_preview()
+
+
+def _queue_panel_preview(mat, manual=False):
+    key = mat.session_uid
+    if not manual and key in _panel_preview_attempted:
+        return
+    _panel_preview_attempted.add(key)
+    _panel_preview_queue[key] = mat.name_full
+    if not bpy.app.timers.is_registered(_run_panel_preview_queue):
+        bpy.app.timers.register(_run_panel_preview_queue, first_interval=0.1)
+
+
+def _run_panel_preview_queue():
+    if not _panel_preview_queue:
+        return None
+    now = monotonic()
+    if not _preview_can_launch(now):
+        return 0.2
+    key, name = _panel_preview_queue.popitem(last=False)
+    mat = bpy.data.materials.get(name)
+    if mat and mat.session_uid == key and mat.is_editable:
+        try:
+            _start_native_preview(mat, now)
+        except (RuntimeError, ReferenceError, TypeError, AttributeError):
+            pass
+    return 0.2 if _panel_preview_queue else None
+
+
+def _reset_preview_scheduler():
+    global _preview_pause_until, _preview_launch_until, _viewport_invalidation_until
+    _panel_preview_queue.clear()
+    _panel_preview_attempted.clear()
+    _preview_load_cache.clear()
+    if bpy.app.timers.is_registered(_run_panel_preview_queue):
+        bpy.app.timers.unregister(_run_panel_preview_queue)
+    _viewport_pending.clear()
+    _preview_pause_until = _preview_launch_until = _viewport_invalidation_until = 0.0
+
+
+def _heavy_preview_scene(scene):
+    if scene is None:
+        return False
+    key = scene.session_uid
+    now = monotonic()
+    cached = _preview_load_cache.get(key)
+    if cached and now < cached[0]:
+        return cached[1]
+    # Count only up to the threshold. No evaluated meshes, texture loads or
+    # per-face iteration. Cache the classification across all grid tiles.
+    objects = scene.objects
+    heavy = len(objects) >= 500
+    if not heavy:
+        faces = 0
+        for ob in objects:
+            if ob.type == 'MESH':
+                faces += len(ob.data.polygons)
+                if faces >= 500000:
+                    heavy = True
+                    break
+    if len(_preview_load_cache) >= 16:
+        _preview_load_cache.clear()
+    _preview_load_cache[key] = (now + 5.0, heavy)
+    return heavy
+
+
+def _auto_native_previews(scene=None):
     prefs = cme_prefs()
-    return bool(prefs and prefs.auto_native_previews)
+    if not prefs or not prefs.auto_native_previews:
+        return False
+    if not prefs.safe_large_scene_previews:
+        return True
+    if scene is None:
+        scene = bpy.context.scene
+    return not _heavy_preview_scene(scene)
 
 def thumbnail_icon(mat):
     # Cached ID thumbnails use Blender's icon renderer, not live preview regions.
     try:
         preview = mat.preview
-        if not _auto_native_previews():
-            return preview.icon_id if preview and min(preview.icon_size) > 0 else 0
-        preview = preview or mat.preview_ensure()
-        icon = layout_icon(mat) or (preview.icon_id if preview else 0)
+        icon = preview.icon_id if preview and min(preview.icon_size) > 0 else 0
+        # The panel may ask for an initial icon, but the job is dispatched
+        # later by the same scheduler, never from the layout draw callback.
+        if not icon and not _grid_instances and _auto_native_previews() and mat.is_editable:
+            _queue_panel_preview(mat)
     except (RuntimeError, AttributeError):
         icon = 0
     return icon
@@ -4515,17 +4672,14 @@ class CME_OT_refresh_previews(Operator):
             targets.add(scene.cme_active)
         count = 0
         if not _grid_instances:
-            # Native main-panel refresh works even if the floating grid is closed.
+            # Native panel refresh also uses the shared non-overlapping job queue.
             for mat in targets:
-                if not mat.is_editable: continue
-                try:
-                    mat.preview_ensure()
-                    mat.asset_generate_preview()
+                if mat.is_editable:
+                    _queue_panel_preview(mat, manual=True)
                     count += 1
-                except (RuntimeError,ReferenceError,TypeError,AttributeError): pass
         else:
             count = len(targets)
-        _clear_preview_pixels()
+        # Keep the existing valid thumbnail visible until its replacement arrives.
         for instance in list(_grid_instances):
             for mat in targets:
                 key=(mat.name,mat.as_pointer())
@@ -4769,6 +4923,7 @@ def _preview_identity(mat):
 
 def _native_preview_data(mat):
     try:
+        if _native_render_busy(): return None
         p = mat.preview
         if p is None: return None
         w,h = p.image_size
@@ -5268,7 +5423,89 @@ class _GridRuntime:
                                    self.region_key, self.area_type, self.wm_key)
             if live is not None: live[2].tag_redraw()
 
+    def queue_viewport_action(self, action):
+        # A click immediately pauses new thumbnail jobs. Let the existing native
+        # job finish without blocking Blender's main thread, then execute once.
+        pending = getattr(self, '_pending_viewport_actions', None)
+        if pending is None:
+            pending = self._pending_viewport_actions = {}
+        if action in pending:
+            return
+        override_args = {}
+        layer_key = None
+        if action == 'OVERRIDE':
+            live = self.live_context()
+            if live is None:
+                return
+            layer = live[1].view_layer
+            layer_key = layer.as_pointer()
+            previous = layer.material_override
+            target = None if previous else material(self.scene)
+            if previous is None and target is None:
+                return
+            override_args = dict(queued=True,
+                expected_uid=str(previous.session_uid) if previous else '',
+                target_uid=str(target.session_uid) if target else '',
+                target_name=target.name_full if target else '')
+        now = monotonic()
+        deadline = now + 30.0
+        _pause_preview_requests(now)
+        def finish():
+            pending.pop(action, None)
+            _viewport_pending.discard(run)
+        def run():
+            if self.closed or self.history_suspended or _history_in_progress:
+                finish()
+                return None
+            live = self.live_context()
+            if live is None or live[1].scene.name_full != self.scene_name:
+                finish()
+                return None
+            if _preview_job_busy(monotonic()):
+                if monotonic() < deadline:
+                    return 0.15
+                finish()
+                self.redraw()
+                print('Compact Material Editor: viewport action timed out waiting for Blender render job:', action)
+                try:
+                    _, win, area, region = live
+                    with bpy.context.temp_override(window=win, area=area, region=region):
+                        bpy.context.window_manager.popup_menu(
+                            lambda menu, ctx: menu.layout.label(text='Preview/render still running. Try again when it finishes.'),
+                            title='Compact Material Editor', icon='INFO')
+                except (RuntimeError, ReferenceError, AttributeError):
+                    pass
+                return None
+            try:
+                _, win, area, region = live
+                with bpy.context.temp_override(window=win, area=area, region=region):
+                    if action == 'OVERRIDE':
+                        if win.view_layer.as_pointer() == layer_key and bpy.ops.cme.override_material.poll():
+                            bpy.ops.cme.override_material('EXEC_DEFAULT', True, **override_args)
+                    elif _viewport_edit_begin():
+                        try:
+                            _grid_viewport_action(self, bpy.context, action)
+                        finally:
+                            _viewport_edit_end()
+                self.redraw()
+            except (RuntimeError, ReferenceError, TypeError, ValueError, AttributeError) as exc:
+                print(f'Compact Material Editor {action}: {exc}')
+            finally:
+                finish()
+                _pause_preview_requests(monotonic())
+            return None
+        pending[action] = run
+        _viewport_pending.add(run)
+        try:
+            bpy.app.timers.register(run, first_interval=0.0)
+        except Exception:
+            finish()
+            raise
+        self.redraw()
+
     def queue_edit(self, operator, execution='EXEC_DEFAULT', *, reveal_new=False, **kwargs):
+        if operator == 'override_material':
+            return self.queue_viewport_action('OVERRIDE')
         # Execute outside the long-lived overlay modal callback. Explicitly enable
         # native operator undo; never add a second manual undo_push for the same edit.
         pending = getattr(self, '_pending_edits', None)
@@ -5309,14 +5546,20 @@ class _GridRuntime:
             if bpy.app.timers.is_registered(callback):
                 bpy.app.timers.unregister(callback)
         pending.clear()
+        viewport = getattr(self, '_pending_viewport_actions', {})
+        for callback in tuple(viewport.values()):
+            if bpy.app.timers.is_registered(callback):
+                bpy.app.timers.unregister(callback)
+            _viewport_pending.discard(callback)
+        viewport.clear()
 
     def request_next_preview(self, context, now):
-        # One job per tick. A slow or delayed tile must never block the page.
-        if self.scene.cme_text_tiles or now - self.last_preview_request < .25:
+        # Only one native render job globally, including a start-up grace period.
+        if self.scene.cme_text_tiles or now - self.last_preview_request < .75 or not _preview_can_launch(now):
             return
         active = material(self.scene)
         active_ptr = active.as_pointer() if active else 0
-        auto = _auto_native_previews()
+        auto = _auto_native_previews(self.scene)
         queue = sorted(set(self.preview_queue), key=lambda k: (
             k not in self.manual_previews, k not in self.dirty_previews, k[1] in self.requested,
             k[1] != active_ptr, k[0] != self.hover_name, k[0]))
@@ -5338,18 +5581,12 @@ class _GridRuntime:
             self.last_preview_request = now
             self.requested[pointer] = now + 2.0
             try:
-                mat.preview_ensure()
-                mat.asset_generate_preview()
+                _start_native_preview(mat, now)
             except (RuntimeError, ReferenceError, TypeError, AttributeError):
-                try:
-                    with context.temp_override(window=self.window, area=self.area, region=self.region, id=mat):
-                        if not bpy.ops.ed.lib_id_generate_preview.poll():
-                            return
-                        result = bpy.ops.ed.lib_id_generate_preview()
-                        if not {'FINISHED','RUNNING_MODAL'} & result:
-                            return
-                except (RuntimeError, ReferenceError, TypeError, AttributeError):
-                    return
+                # Do not start a second native preview operator on failure. A
+                # later explicit refresh can retry after the current job settles.
+                self.manual_previews.discard(key)
+                return
             self.manual_previews.discard(key)
             self.requested[pointer] = now + (6.0 if dirty else 15.0)
             self.retry.pop(key, None)
@@ -5590,7 +5827,7 @@ class _GridRuntime:
                         elif key == 'OVERRIDE':
                             self.queue_edit('override_material')
                         elif key in {'VERTEX_PREVIEW','FACE_ORIENTATION','BACKFACE_CULLING'}:
-                            _grid_viewport_action(self, context, key)
+                            self.queue_viewport_action(key)
                         elif key in {'VIEWPORT','COLOR','SURFACE_SETTINGS','GROUP_INPUTS'}:
                             self.queue_edit('quick_color', 'INVOKE_DEFAULT', material_name=name, channel=key)
                         else:
@@ -6491,7 +6728,7 @@ class _GridRuntime:
                                ('FACE_ORIENTATION','Face Orientation','Faces',bool(view.spaces.active.overlay.show_face_orientation and view.spaces.active.overlay.show_overlays) if view else False,view is not None)]
                     bw = max(1,(content_width-16)//5)
                     for i,(key,label,short,on,enabled) in enumerate(buttons):
-                        status = '' if i==0 else (': On' if on else ': Off')
+                        status = ': Wait' if key in getattr(self, '_pending_viewport_actions', {}) else '' if i==0 else (': On' if on else ': Off')
                         quick_button(key,content_left+i*(bw+4),qy+6,content_right-(content_left+i*(bw+4)) if i==4 else bw,fit_label((label if bw>=180 else short)+status,bw-28),tint=(.29,.34,.43,1) if i==0 else (.23,.40,.66,1) if on else (.29,.29,.29,1),enabled=enabled)
                 else:
                     text(content_left+1,qy+43,fit_label('Select a material to edit its color and texture',content_width-8),12)
@@ -6692,11 +6929,11 @@ class _GridRuntime:
                     if now < deadline or key in self.manual_previews:
                         self.pending = True
                     if now >= ready:
-                        if (key in self.manual_previews or (_auto_native_previews() and (now < deadline or key[1] not in self.requested))) and now >= self.requested.get(key[1],0):
+                        if (key in self.manual_previews or (_auto_native_previews(self.scene) and key[1] not in self.requested)) and now >= self.requested.get(key[1],0):
                             self.preview_queue.append(key)
                         # Compare content even when the native image size is unchanged.
                         if (key not in self.manual_previews and
-                                (baseline is not None or key[1] in self.requested or not _auto_native_previews()) and
+                                (baseline is not None or key[1] in self.requested or not _auto_native_previews(self.scene)) and
                                 now >= self.retry.get(key,(0,0))[0] and monotonic() < upload_deadline):
                             self.retry[key] = (now+.20,0)
                             data = _native_preview_data(mat)
@@ -6726,7 +6963,7 @@ class _GridRuntime:
                 if tex is None and not dirty:
                     tex = _get_gpu_preview(self.window_key, identity, self.preview_signatures[key])
                     if tex is not None: self.cache[key] = tex
-                if tex is None and not dirty and (idle or first_draw) and uploads < 8 and probes < 12 and monotonic() < upload_deadline and now >= self.retry.get(key, (0,0))[0]:
+                if tex is None and not dirty and (idle or first_draw) and uploads < 8 and probes < 12 and monotonic() < upload_deadline and now >= self.retry.get(key, (0,0))[0] and not _native_render_busy():
                     probes += 1
                     attempts = self.retry.get(key,(0,0))[1] + 1
                     self.retry[key] = (now + min(0.65, 0.10 * attempts), attempts)
@@ -6747,8 +6984,7 @@ class _GridRuntime:
                             stored = _get_preview(identity, sig)
                             if stored is not None:
                                 pw, ph, pixels = stored
-                            elif _auto_native_previews() and not first_draw and attempts == 1 and not _complex_preview(mat):
-                                thumbnail_icon(mat)
+                            # Native generation is dispatched exclusively by the scheduler.
                         if pixels is not None:
                             uploads += 1
                             buf = gpu.types.Buffer('FLOAT', len(pixels), _opaque_preview_pixels(pixels))
@@ -6765,7 +7001,7 @@ class _GridRuntime:
                         _forget_preview(identity)
                         self.retry.pop(key,None)
                         self.pending = True
-                    elif now >= self.requested.get(key[1],0):
+                    elif _auto_native_previews(self.scene) and key[1] not in self.requested:
                         self.preview_queue.append(key)
                         self.pending = True
                 approximate = False
@@ -6786,7 +7022,7 @@ class _GridRuntime:
                         approximate = True
                 if tex is None:
                     self.pending = True
-                    if not dirty and key in self.retry and now >= self.requested.get(key[1], 0):
+                    if not dirty and _auto_native_previews(self.scene) and key[1] not in self.requested:
                         self.preview_queue.append(key)
                     entry = self.fallback.get(key)
                     if not (dirty and self.scene.cme_delayed_preview and now < dirty[1]) and not first_draw and fallback_uploads < 2 and monotonic() < upload_deadline and ((entry is None and idle) or (entry is not None and check_changes and now >= entry[0])):
@@ -6828,7 +7064,14 @@ class _GridRuntime:
                     batch=image_batch(a,b,q,r)
                     gpu.state.blend_set('NONE')
                     sh.bind(); sh.uniform_sampler('image',texture); batch.draw(sh)
-                    if dirty: text(x+8,y+26,'Live approx.' if approximate else 'Refresh needed' if now >= deadline or (not _auto_native_previews() and key not in self.manual_previews and key[1] not in self.requested) else 'Updating...',10)
+                    if dirty:
+                        status = ('Live approx.' if approximate else
+                                  'Paused' if _viewport_pending or now < _preview_pause_until else
+                                  'Refresh needed' if (now >= deadline or
+                                    (key[1] in self.requested and now >= self.requested[key[1]]) or
+                                    (not _auto_native_previews(self.scene) and key not in self.manual_previews)) else
+                                  'Queued' if key[1] not in self.requested else 'Updating...')
+                        text(x+8,y+26,status,10)
                     elif approximate: text(x+8,y+26,'Approx.',10)
                 else:
                     text(x+8,y+tile//2,'Preview pending',12)
@@ -7557,6 +7800,7 @@ def _reset_runtime(*args):
     _rename_dialog_windows.clear()
     _image_browser_cooldown.clear()
     for instance in list(_grid_instances): instance.close()
+    _reset_preview_scheduler()
     _detached_windows.clear()
     _detached_viewports.clear()
     _clear_preview_pixels()
@@ -7592,6 +7836,7 @@ def _history_prepare(*args):
     for instance in list(_grid_instances)+list(bake_ao._overlays):
         if not _history_step('suspend editor', instance.history_prepare):
             _history_step('close unsafe editor', instance.close)
+    _history_step('reset preview scheduler', _reset_preview_scheduler)
     _history_step('clear previews', _clear_preview_pixels)
     _history_step('invalidate materials', invalidate_materials)
 
@@ -7627,6 +7872,8 @@ def _preview_cache_updates(scene, depsgraph):
             image_changed = True
     if not changed and not trees and not image_changed: return
     now = monotonic()
+    if now < _viewport_invalidation_until:
+        return
     for grid in list(_grid_instances):
         if grid.history_suspended or grid.scene is None or grid.live_context() is None: continue
         active = material(grid.scene)
@@ -7776,6 +8023,7 @@ def unregister():
         _image_browser_windows.clear()
         _rename_dialog_windows.clear()
         _image_browser_cooldown.clear()
+        _reset_preview_scheduler()
         _clear_preview_pixels()
         invalidate_materials()
         _detached_windows.clear()

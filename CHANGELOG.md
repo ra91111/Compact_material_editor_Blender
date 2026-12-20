@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.104
+
+- Serialize native preview jobs across the material grid and native panel; avoid starting renders from drawing callbacks.
+- Defer Override (preserving the clicked material), Vertex Color, Backface Culling and Face Orientation until the active native preview job completes. Pause thumbnail requests during viewport changes and show queued state.
+- Default heavy-scene safety pauses automatic native preview rendering at 500 objects or 500,000 mesh faces (manual refresh is still available; configurable in preferences).
+- Preserve cached thumbnails, avoid repeat requests for unchanged results and suppress thumbnail invalidation from viewport-only changes.
+- Remove redundant explicit dependency-graph tags when toggling material backface culling, and cancel pending actions on close, undo, file load and disable.
+
 ## 1.0.103
 
 - Hide the docked Shader Editor toolbar and sidebar synchronously, avoiding native region fade animations that could redraw them over the material grid.

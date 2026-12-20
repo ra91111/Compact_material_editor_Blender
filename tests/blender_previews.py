@@ -26,19 +26,26 @@ grid=NS(scene=scene,requested={ka[1]:40},dirty_previews={},native_stamps={},
 def tick(t):
     cme._GridRuntime.request_next_preview(grid,bpy.context,t)
 with patch.object(cme,'bpy',NS(data=NS(materials={m.name:proxy(m) for m in (a,b)}))), \
+     patch.object(cme,'_native_render_busy',return_value=False) as busy, \
      patch.object(cme,'_auto_native_previews',return_value=True) as auto:
     cme._mark_grid_preview_dirty(grid,a,ka,10)
     assert ka[1] not in grid.requested
     tick(10.05)
     assert jobs==[b.name]
     tick(10.4)
+    assert jobs==[b.name]  # global launch grace
+    busy.return_value=True
+    tick(10.9)
+    assert jobs==[b.name]  # native preview job running
+    busy.return_value=False
+    tick(11.0)
     assert jobs==[b.name,a.name]
     print('PASS complex material refresh and independent queue')
     cme._mark_grid_preview_dirty(grid,a,ka,11)
     cme._mark_grid_preview_dirty(grid,a,ka,11.2)
     tick(11.4)
     assert len(jobs)==2
-    tick(11.6)
+    tick(11.8)
     assert jobs==[b.name,a.name,a.name]
     print('PASS debounce and stale cooldown reset')
     auto.return_value=False
@@ -57,4 +64,27 @@ with patch.object(cme,'bpy',NS(data=NS(materials={m.name:proxy(m) for m in (a,b)
     tick(16)
     assert len(jobs)==5
     print('PASS names-only mode pauses preview requests')
+    cme._pause_preview_requests(16, 2)
+    cme._mark_grid_preview_dirty(grid,a,ka,16.1,manual=True)
+    tick(17.5)
+    assert len(jobs)==5
+    pending=object(); cme._viewport_pending.add(pending)
+    tick(18.5)
+    assert len(jobs)==5
+    cme._viewport_pending.remove(pending)
+    tick(18.6)
+    assert len(jobs)==6
+    print('PASS global viewport cooldown and pending-action priority')
+# Large-scene policy is evaluated using actual Blender datablocks.
+heavy=bpy.data.scenes.new("CME QA Heavy")
+for i in range(500):
+    heavy.collection.objects.link(bpy.data.objects.new("QA Empty", None))
+assert cme._heavy_preview_scene(heavy)
+assert not cme._heavy_preview_scene(scene)
+with patch.object(cme, 'cme_prefs', return_value=NS(auto_native_previews=True,safe_large_scene_previews=True)):
+    assert cme._auto_native_previews(scene)
+    assert not cme._auto_native_previews(heavy)
+with patch.object(cme, 'cme_prefs', return_value=NS(auto_native_previews=True,safe_large_scene_previews=False)):
+    assert cme._auto_native_previews(heavy)
+print('PASS large-scene protection and preference opt-out')
 cme.unregister()

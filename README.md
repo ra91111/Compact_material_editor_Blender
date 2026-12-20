@@ -2,7 +2,10 @@
 
 ![Compact Material Editor for Blender](artwork/featured-image.webp)
 
-**Version 1.0.103 · Blender 4.5.0–5.3.x (target compatibility) · GPL-3.0-or-later**
+**Version 1.0.104 · Blender 4.5.0–5.3.x (target compatibility) · GPL-3.0-or-later**
+
+**Heavy-scene preview safety (1.0.104):** Automatic native preview jobs pause in scenes with at least 500 objects or 500,000 mesh faces by default. Existing cached previews remain visible; explicit refresh renders serially. Change this in the add-on preferences if needed. Override, Vertex Color, Cull and Faces wait for any active native preview job to finish before changing the viewport.
+
 
 A compact material management and shader editing tool inspired by the 3ds Max Compact Material Editor, designed for environment art and game development.
 
